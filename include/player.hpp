@@ -1,31 +1,71 @@
 #ifndef PLAYER_H
 #define PLAYER_H
 
-// bag_player::Player
+// bag_reader：仿照 rosbag play / subscribe 模型拆分的发布端与订阅端。
 //
-// Real-time (timestamp-throttled) ROS1 bag playback with a plain-C++ (no ROS
-// headers) deserializer that turns each message payload into JSON text using
-// the msg definition embedded in the bag. Image payloads
-// (sensor_msgs/Image / sensor_msgs/CompressedImage) can be extracted as raw
-// bytes for external visualization; this header itself stays OpenCV-free.
+//   发布端 Publisher
+//     职责：解析 bag 文件（文件级元信息、连接表），打开 TCP 监听端口；
+//     客户端（订阅端）连接并声明要订阅的 topic 后，发布端按时间线
+//     （实时节流）把每条消息以原始字节帧的形式流式发送给客户端，
+//     结束后发送 FRAME_END 帧。订阅端完全不接触 bag 文件。
+//
+//   订阅端 Subscriber
+//     职责：通过 TCP 连接发布端，报出自己需要的 topic 列表；接收
+//     连接表（topic -> datatype + message_definition）和消息帧，
+//     负责全部反序列化工作——把二进制 payload 解码成 JSON 文本
+//     （dump_json），或提取传感器图像字节（extract_image）。
+//     本类完全不使用 bag_rdr（也不链接 bag_rdr.cpp），只依赖网络帧内容。
+//
+// 协议（自定义、无状态小端字节流）：
+//   帧 = [u32 magic][u8 kind][u32 len][payload]
+//     kind 1 FRAME_SUBSCRIBE   client -> server：u32 count + 若干 u32 len/topic
+//     kind 2 FRAME_CONNECTION  server -> client：连接表（topic/datatype/msg_def）
+//     kind 3 FRAME_MESSAGE     server -> client：u64 secs, u64 nsecs, topic, data
+//     kind 4 FRAME_END         server -> client：播放结束
+//
+// 图像默认只给出原始字节；同时提供 image->cv::Mat 的转换函数
+// to_cv_mat()（依赖 OpenCV core/imgproc 头文件），供订阅端直接可视化。
 
 #include "bag_rdr.hpp"
 
+#include <arpa/inet.h>
+#include <errno.h>
+#include <signal.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+// Image -> cv::Mat 转换依赖 OpenCV core/imgproc。
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace bag_player
 {
 
-// ---- msg definition parsing -------------------------------------------
+// ==========================================================================
+// 消息定义解析基础设施（字段描述 / 二进制读取器 / 解码节点 / 类型查找），
+// 由订阅端 Subscriber 使用。
+// ==========================================================================
 struct ros_field
 {
     std::string type;
@@ -43,7 +83,6 @@ struct msg_def
 
 using defs_map = std::map<std::string, msg_def>;
 
-// ---- binary reader -----------------------------------------------------
 struct bin_reader
 {
     const char* p;
@@ -103,7 +142,6 @@ struct bin_reader
     bool read_f64(double& v)  { uint64_t u; if (!read_u64(u)) return false; std::memcpy(&v, &u, 8); return true; }
 };
 
-// ---- value node ---------------------------------------------------------
 struct value_node
 {
     enum kind_t { NUL, NUM, FLAG, STRING, TIMEV, BYTES, ARRAY, OBJECT } kind = NUL;
@@ -217,7 +255,721 @@ static void skip_value(bin_reader& r, const defs_map& defs, const ros_field& f)
             skip_value(r, defs, subf);
 }
 
-class Player
+// ---- msg definition parsing ----------------------------------------------
+static void split_msg_parts(const std::string& text, std::vector<std::string>& parts)
+{
+    std::string cur;
+    size_t n = text.size();
+    size_t i = 0;
+    while (i < n) {
+        size_t j = text.find('\n', i);
+        if (j == std::string::npos)
+            j = n;
+        std::string line = text.substr(i, j - i);
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        bool is_sep = line.size() >= 10
+                   && line.find_first_not_of('=') == std::string::npos;
+        if (is_sep) {
+            if (!cur.empty()) {
+                parts.push_back(cur);
+                cur.clear();
+            }
+        } else {
+            cur += line;
+            cur += '\n';
+        }
+        i = j + 1;
+    }
+    if (!cur.empty())
+        parts.push_back(cur);
+}
+
+static void parse_msg_part(const std::string& part, msg_def& md)
+{
+    size_t n = part.size();
+    size_t i = 0;
+    while (i < n) {
+        size_t j = part.find('\n', i);
+        if (j == std::string::npos)
+            j = n;
+        std::string line = part.substr(i, j - i);
+        i = j + 1;
+
+        size_t hash = line.find('#');
+        if (hash != std::string::npos)
+            line = line.substr(0, hash);
+        size_t b = line.find_first_not_of(" \t\r");
+        if (b == std::string::npos)
+            continue;
+        size_t e = line.find_last_not_of(" \t\r");
+        line = line.substr(b, e - b + 1);
+        if (line.empty())
+            continue;
+
+        size_t ws = line.find_first_of(" \t");
+        std::string type_spec = (ws == std::string::npos) ? line : line.substr(0, ws);
+        std::string rest      = (ws == std::string::npos) ? ""   : line.substr(ws);
+        size_t nb = rest.find_first_not_of(" \t");
+        std::string name = (nb == std::string::npos) ? "" : rest.substr(nb);
+
+        if (name.empty() || name.find('=') != std::string::npos)
+            continue;
+
+        ros_field f;
+        size_t br = type_spec.find('[');
+        if (br != std::string::npos) {
+            if (type_spec.back() != ']')
+                continue;
+            f.is_array = true;
+            std::string cnt = type_spec.substr(br + 1, type_spec.size() - br - 2);
+            f.is_fixed_array = !cnt.empty();
+            if (f.is_fixed_array)
+                f.fixed_len = (int)strtol(cnt.c_str(), nullptr, 10);
+            f.type = type_spec.substr(0, br);
+        } else {
+            f.type = type_spec;
+        }
+        f.name = name;
+        md.fields.push_back(f);
+    }
+}
+
+static void parse_all_definitions(const std::string& text,
+                                  const std::string& top_name,
+                                  defs_map& defs)
+{
+    std::vector<std::string> parts;
+    split_msg_parts(text, parts);
+    for (size_t pid = 0; pid < parts.size(); ++pid) {
+        std::string part      = parts[pid];
+        std::string part_name = (pid == 0) ? top_name : "";
+        if (part.compare(0, 5, "MSG: ") == 0) {
+            size_t nl = part.find('\n');
+            part_name = part.substr(5, (nl == std::string::npos) ? std::string::npos : nl - 5);
+            part      = (nl == std::string::npos) ? std::string() : part.substr(nl + 1);
+        }
+        if (part_name.empty())
+            continue;
+        msg_def md;
+        md.name = part_name;
+        parse_msg_part(part, md);
+        defs[part_name] = md;
+    }
+}
+
+// ---- decoding helpers -----------------------------------------------------
+static void json_escape_print(const char* data, size_t len)
+{
+    putchar('"');
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)data[i];
+        switch (c) {
+            case '"':  fputs("\\\"", stdout); break;
+            case '\\': fputs("\\\\", stdout); break;
+            case '\n': fputs("\\n", stdout);  break;
+            case '\r': fputs("\\r", stdout);  break;
+            case '\t': fputs("\\t", stdout);  break;
+            default:
+                if (c < 0x20)
+                    printf("\\u%04x", (unsigned)c);
+                else
+                    putchar(c);
+        }
+    }
+    putchar('"');
+}
+
+static void decode_scalar(bin_reader& r, const std::string& type, value_node& out)
+{
+    if (type == "bool") {
+        uint8_t v; if (r.read_u8(v)) { out.kind = value_node::FLAG; out.flag = (v != 0); }
+    } else if (type == "int8" || type == "byte") {
+        int8_t v; if (r.read_i8(v)) { out.kind = value_node::NUM; out.num = (double)(int)v; }
+    } else if (type == "char" || type == "uint8") {
+        uint8_t v; if (r.read_u8(v)) { out.kind = value_node::NUM; out.num = (double)(unsigned)v; }
+    } else if (type == "int16") {
+        int16_t v; if (r.read_i16(v)) { out.kind = value_node::NUM; out.num = v; }
+    } else if (type == "uint16") {
+        uint16_t v; if (r.read_u16(v)) { out.kind = value_node::NUM; out.num = v; }
+    } else if (type == "int32") {
+        int32_t v; if (r.read_i32(v)) { out.kind = value_node::NUM; out.num = v; }
+    } else if (type == "uint32") {
+        uint32_t v; if (r.read_u32(v)) { out.kind = value_node::NUM; out.num = v; }
+    } else if (type == "int64") {
+        int64_t v; if (r.read_i64(v)) { out.kind = value_node::NUM; out.num = (double)v; }
+    } else if (type == "uint64") {
+        uint64_t v; if (r.read_u64(v)) { out.kind = value_node::NUM; out.num = (double)v; }
+    } else if (type == "float32") {
+        float v; if (r.read_f32(v)) { out.kind = value_node::NUM; out.num = v; }
+    } else if (type == "float64") {
+        double v; if (r.read_f64(v)) { out.kind = value_node::NUM; out.num = v; }
+    } else if (type == "string") {
+        uint32_t len;
+        if (!r.read_u32(len)) { r.ok = false; return; }
+        if (len > r.remaining()) { r.ok = false; return; }
+        const char* s;
+        if (r.read_raw(&s, len)) {
+            out.kind = value_node::STRING;
+            out.str.assign(s, len);
+        }
+    } else if (type == "time" || type == "duration") {
+        int32_t sec = 0, nsec = 0;
+        r.read_i32(sec);
+        r.read_i32(nsec);
+        out.kind = value_node::TIMEV;
+        out.isec = sec;
+        out.insec = nsec;
+    }
+}
+
+static void decode_struct(bin_reader& r, const defs_map& defs,
+                          const std::string& type, value_node& out);
+
+static void decode_value(bin_reader& r, const defs_map& defs,
+                         const std::string& type, value_node& out)
+{
+    if (is_primitive(type))
+        decode_scalar(r, type, out);
+    else
+        decode_struct(r, defs, type, out);
+}
+
+static void decode_field(bin_reader& r, const defs_map& defs,
+                         const ros_field& f, value_node& out)
+{
+    if (!f.is_array) {
+        decode_value(r, defs, f.type, out);
+        return;
+    }
+
+    uint32_t count = 0;
+    if (f.is_fixed_array) {
+        count = (uint32_t)f.fixed_len;
+    } else {
+        uint32_t c;
+        if (!r.read_u32(c)) { out.kind = value_node::NUL; return; }
+        count = c;
+    }
+    if (count > r.remaining()) {
+        if (r.ok)
+            fprintf(stderr, "warning: array '%s[%u]' length exceeds remaining bytes\n",
+                    f.name.c_str(), count);
+        r.ok = false;
+        out.kind = value_node::NUL;
+        return;
+    }
+    if (count == 0) {
+        out.kind = value_node::ARRAY;
+        return;
+    }
+
+    if (f.type == "uint8" || f.type == "char" || f.type == "int8") {
+        // byte array -> keep raw bytes for image payloads / hex preview
+        const char* s;
+        if (r.read_raw(&s, count)) {
+            out.kind = value_node::BYTES;
+            out.str.assign(s, count);
+        }
+        return;
+    }
+
+    const uint32_t max_elements = 1024;
+    if (count > max_elements) {
+        out.kind = value_node::ARRAY;
+        out.skipped = count;
+        // skip the payload so a later summary offset stays consistent
+        if (is_primitive(f.type)) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (f.type == "string") {
+                    uint32_t len;
+                    if (!r.read_u32(len)) { r.ok = false; return; }
+                    r.skip(len);
+                } else if (f.type == "time" || f.type == "duration") {
+                    r.skip(8);
+                } else {
+                    r.skip(primitive_size(f.type));
+                }
+                if (!r.ok) return;
+            }
+            return;
+        } else {
+            r.ok = false;
+            return;
+        }
+    }
+
+    out.kind = value_node::ARRAY;
+    out.arr.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        value_node elem;
+        decode_value(r, defs, f.type, elem);
+        out.arr.push_back(std::move(elem));
+        if (!r.ok)
+            break;
+    }
+}
+
+static void decode_struct(bin_reader& r, const defs_map& defs,
+                          const std::string& type, value_node& out)
+{
+    const msg_def* md = find_def(defs, type);
+    if (!md || md->fields.empty()) {
+        out.kind = value_node::OBJECT;
+        value_node unk;
+        unk.kind = value_node::STRING;
+        unk.str = type;
+        out.obj.push_back({"__unknown_type__", std::move(unk)});
+        value_node und;
+        und.kind = value_node::NUM;
+        und.num = (double)r.remaining();
+        out.obj.push_back({"__undecoded_bytes__", std::move(und)});
+        r.ok = false;
+        return;
+    }
+    out.kind = value_node::OBJECT;
+    for (const auto& f : md->fields) {
+        value_node field_node;
+        decode_field(r, defs, f, field_node);
+        if (!r.ok)
+            break;
+        out.obj.push_back({f.name, std::move(field_node)});
+    }
+}
+
+static void print_node(const value_node& v)
+{
+    switch (v.kind) {
+        case value_node::NUL:
+            fputs("null", stdout);
+            break;
+        case value_node::NUM:
+            printf("%.17g", (double)v.num);
+            break;
+        case value_node::FLAG:
+            fputs(v.flag ? "true" : "false", stdout);
+            break;
+        case value_node::STRING:
+            json_escape_print(v.str.data(), v.str.size());
+            break;
+        case value_node::TIMEV:
+            printf("{\"sec\":%lld,\"nsec\":%lld}",
+                   (long long)v.isec, (long long)v.insec);
+            break;
+        case value_node::BYTES: {
+            fputs("\"0x", stdout);
+            size_t shown = (v.str.size() < 64) ? v.str.size() : 64;
+            for (size_t i = 0; i < shown; ++i)
+                printf("%02x", (unsigned char)v.str[i]);
+            if (v.str.size() > shown)
+                fputs("...", stdout);
+            printf("\" (%zu bytes)", v.str.size());
+            break;
+        }
+        case value_node::ARRAY:
+            if (v.skipped > 0) {
+                printf("[.. %ld elements, skipped ..]", v.skipped);
+                break;
+            }
+            putchar('[');
+            for (size_t i = 0; i < v.arr.size(); ++i) {
+                if (i)
+                    fputs(", ", stdout);
+                print_node(v.arr[i]);
+            }
+            putchar(']');
+            break;
+        case value_node::OBJECT:
+            putchar('{');
+            for (size_t i = 0; i < v.obj.size(); ++i) {
+                if (i)
+                    fputs(", ", stdout);
+                json_escape_print(v.obj[i].first.data(), v.obj[i].first.size());
+                fputs(": ", stdout);
+                print_node(v.obj[i].second);
+            }
+            putchar('}');
+            break;
+    }
+}
+
+// ---- image field readers --------------------------------------------------
+static void read_string_value(bin_reader& r, std::string& out)
+{
+    uint32_t len;
+    if (!r.read_u32(len)) { r.ok = false; return; }
+    if (len > r.remaining()) { r.ok = false; return; }
+    const char* s;
+    if (r.read_raw(&s, len))
+        out.assign(s, len);
+}
+
+static void read_bytes_value(bin_reader& r, const ros_field& f, std::vector<char>& out)
+{
+    uint32_t count = 0;
+    if (f.is_fixed_array) {
+        count = (uint32_t)f.fixed_len;
+    } else {
+        uint32_t c;
+        if (!r.read_u32(c)) { r.ok = false; return; }
+        count = c;
+    }
+    if (count > r.remaining()) { r.ok = false; return; }
+    const char* s;
+    if (r.read_raw(&s, count))
+        out.assign(s, s + count);
+}
+
+// ==========================================================================
+// 网络传输层（小端字节流）
+// ==========================================================================
+static const uint32_t NET_MAGIC = 0x31474142;   // "BAG1" little-endian
+
+// 自动端口发现：发布端从基准端口开始寻找可绑定的空闲端口，订阅端在
+// 相同范围内逐端口探测并握手完成定位。两端共用同一组常量，无需人为指定。
+static const uint16_t kDefaultPortBase = 11411;
+static const int      kPortScanRange   = 64;
+
+// Subscriber 默认连接本机发布端；无需人为指定 host。
+static const char     kDefaultHost[]   = "127.0.0.1";
+
+enum net_frame_kind : uint8_t
+{
+    FRAME_SUBSCRIBE  = 1,   // client -> server
+    FRAME_CONNECTION = 2,   // server -> client
+    FRAME_MESSAGE    = 3,   // server -> client
+    FRAME_END        = 4,   // server -> client
+};
+
+// 供 listen/connect 使用：忽略 SIGPIPE 使 write 失败通过返回码暴露。
+static void ignore_sigpipe()
+{
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &sa, nullptr);
+}
+
+static bool tcp_write_all(int fd, const void* data, size_t n)
+{
+    const char* p = (const char*)data;
+    size_t sent = 0;
+    while (sent < n) {
+#ifdef MSG_NOSIGNAL
+        ssize_t r = ::send(fd, p + sent, n - sent, MSG_NOSIGNAL);
+#else
+        ssize_t r = ::send(fd, p + sent, n - sent, 0);
+#endif
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (r == 0)
+            return false;
+        sent += (size_t)r;
+    }
+    return true;
+}
+
+static bool tcp_read_all(int fd, void* data, size_t n)
+{
+    char* p = (char*)data;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = ::recv(fd, p + got, n - got, 0);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (r == 0)
+            return false;   // peer closed
+        got += (size_t)r;
+    }
+    return true;
+}
+
+// ---- little-endian payload writers / readers ------------------------------
+static void put_u32(std::string& out, uint32_t v)
+{
+    out.push_back((char)(v & 0xff));
+    out.push_back((char)((v >> 8) & 0xff));
+    out.push_back((char)((v >> 16) & 0xff));
+    out.push_back((char)((v >> 24) & 0xff));
+}
+
+static void put_u64(std::string& out, uint64_t v)
+{
+    for (int i = 0; i < 8; ++i)
+        out.push_back((char)((v >> (8 * i)) & 0xff));
+}
+
+static void put_str(std::string& out, const std::string& s)
+{
+    put_u32(out, (uint32_t)s.size());
+    out += s;
+}
+
+static bool get_u32(const char* p, size_t n, size_t& off, uint32_t& v)
+{
+    if (off + 4 > n)
+        return false;
+    const uint8_t* b = (const uint8_t*)(p + off);
+    v = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+        ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    off += 4;
+    return true;
+}
+
+static bool get_u64(const char* p, size_t n, size_t& off, uint64_t& v)
+{
+    if (off + 8 > n)
+        return false;
+    const uint8_t* b = (const uint8_t*)(p + off);
+    v = 0;
+    for (int i = 0; i < 8; ++i)
+        v |= (uint64_t)b[i] << (8 * i);
+    off += 8;
+    return true;
+}
+
+static bool get_str(const char* p, size_t n, size_t& off, std::string& s)
+{
+    uint32_t len;
+    if (!get_u32(p, n, off, len))
+        return false;
+    if (off + len > n)
+        return false;
+    s.assign(p + off, len);
+    off += len;
+    return true;
+}
+
+// ---- frame serialization --------------------------------------------------
+static bool write_frame(int fd, uint8_t kind, const std::string& payload)
+{
+    char hdr[9];
+    uint32_t magic = NET_MAGIC;
+    uint32_t len = (uint32_t)payload.size();
+    hdr[0] = (char)(magic & 0xff);
+    hdr[1] = (char)((magic >> 8) & 0xff);
+    hdr[2] = (char)((magic >> 16) & 0xff);
+    hdr[3] = (char)((magic >> 24) & 0xff);
+    hdr[4] = (char)kind;
+    hdr[5] = (char)(len & 0xff);
+    hdr[6] = (char)((len >> 8) & 0xff);
+    hdr[7] = (char)((len >> 16) & 0xff);
+    hdr[8] = (char)((len >> 24) & 0xff);
+    if (!tcp_write_all(fd, hdr, 9))
+        return false;
+    if (!len)
+        return true;
+    return tcp_write_all(fd, payload.data(), payload.size());
+}
+
+static bool read_frame(int fd, uint8_t& kind, std::string& payload)
+{
+    char hdr[9];
+    if (!tcp_read_all(fd, hdr, 9))
+        return false;
+    uint32_t magic = (uint32_t)(unsigned char)hdr[0] |
+                     ((uint32_t)(unsigned char)hdr[1] << 8) |
+                     ((uint32_t)(unsigned char)hdr[2] << 16) |
+                     ((uint32_t)(unsigned char)hdr[3] << 24);
+    if (magic != NET_MAGIC)
+        return false;
+    kind = (uint8_t)hdr[4];
+    uint32_t len = (uint32_t)(unsigned char)hdr[5] |
+                   ((uint32_t)(unsigned char)hdr[6] << 8) |
+                   ((uint32_t)(unsigned char)hdr[7] << 16) |
+                   ((uint32_t)(unsigned char)hdr[8] << 24);
+    payload.clear();
+    if (len) {
+        payload.resize(len);
+        if (!tcp_read_all(fd, &payload[0], len))
+            return false;
+    }
+    return true;
+}
+
+// ==========================================================================
+// 网络消息（订阅端回调载荷，不依赖 bag_rdr）
+// ==========================================================================
+struct net_message
+{
+    uint64_t sec = 0;       // ROS stamp seconds
+    uint64_t nsec = 0;      // ROS stamp nanoseconds
+    std::string topic;      // e.g. "/imu0"
+    std::string data_type;  // e.g. "sensor_msgs/Imu"
+    std::vector<char> data; // raw serialized payload
+};
+
+// ==========================================================================
+// 具体消息类型（各 topic 对应的数据格式）。
+// 从 net_message 二进制 payload 反序列化得到，订阅回调直接使用：
+//   Imu           -> sensor_msgs/Imu           （/imu0）
+//   Image         -> sensor_msgs/Image         （/cam0/image_raw、/cam1/image_raw）
+//   PointStamped  -> geometry_msgs/PointStamped（/leica/position）
+// 每个类型均继承 net_message，因此 sec/nsec/topic/data_type 等帧元信息
+// 在回调中仍然直接可用。
+// ==========================================================================
+struct StdHeader                // std_msgs/Header
+{
+    uint32_t seq = 0;
+    int32_t stamp_sec = 0;
+    int32_t stamp_nsec = 0;
+    std::string frame_id;
+};
+
+struct Imu : net_message         // sensor_msgs/Imu
+{
+    StdHeader header;
+    double orientation_x = 0, orientation_y = 0, orientation_z = 0, orientation_w = 0;
+    double angular_velocity_x = 0, angular_velocity_y = 0, angular_velocity_z = 0;
+    double linear_acceleration_x = 0, linear_acceleration_y = 0, linear_acceleration_z = 0;
+};
+
+struct Image : net_message       // sensor_msgs/Image
+{
+    StdHeader header;
+    uint32_t height = 0;
+    uint32_t width = 0;
+    std::string encoding;
+    bool is_bigendian = false;
+    uint32_t step = 0;
+    std::vector<char> data;      // 像素字节
+};
+
+// sensor_msgs/Image -> OpenCV Mat。
+// 逐通道解析像素布局，输出为可独立显示的 BGR（多通道）/ 灰度（单通道）图像；
+// 返回的 cv::Mat 拥有独立数据（不引用 Image::data），可安全缓存。
+// 未知/不支持的 encoding 返回空 Mat。
+static inline cv::Mat to_cv_mat(const Image& msg)
+{
+    size_t channels = 0;
+    int cv_type = CV_8UC1;
+    if (msg.encoding == "mono8") {
+        channels = 1;
+        cv_type = CV_8UC1;
+    } else if (msg.encoding == "mono16" || msg.encoding == "16UC1") {
+        channels = 1;
+        cv_type = CV_16UC1;
+    } else if (msg.encoding == "rgb8" || msg.encoding == "bgr8") {
+        channels = 3;
+        cv_type = CV_8UC3;
+    } else if (msg.encoding == "rgba8" || msg.encoding == "bgra8") {
+        channels = 4;
+        cv_type = CV_8UC4;
+    } else if (msg.encoding == "yuv422" || msg.encoding == "yuv4:2:2") {
+        channels = 2;
+        cv_type = CV_8UC2;
+    } else if (msg.encoding == "bayer_bggr8" || msg.encoding == "bayer_rggb8" ||
+               msg.encoding == "bayer_gbrg8" || msg.encoding == "bayer_grbg8") {
+        channels = 1;
+        cv_type = CV_8UC1;
+    } else {
+        fprintf(stderr, "warning: unsupported image encoding '%s'\n",
+                msg.encoding.c_str());
+        return cv::Mat();
+    }
+
+    // 用零拷贝视图包装原始像素；随后 cvtColor / clone 使之成为独立数据。
+    cv::Mat raw((int)msg.height, (int)msg.width, cv_type, (void*)msg.data.data(),
+                (size_t)msg.step ? (size_t)msg.step : (size_t)msg.width * channels);
+
+    cv::Mat out;
+    if (msg.encoding == "rgb8")
+        cv::cvtColor(raw, out, cv::COLOR_RGB2BGR);
+    else if (msg.encoding == "bgr8")
+        out = raw.clone();
+    else if (msg.encoding == "rgba8")
+        cv::cvtColor(raw, out, cv::COLOR_RGBA2BGRA);
+    else if (msg.encoding == "bgra8")
+        out = raw.clone();
+    else if (msg.encoding == "yuv422" || msg.encoding == "yuv4:2:2")
+        cv::cvtColor(raw, out, cv::COLOR_YUV2BGR_YUY2);
+    else if (msg.encoding == "bayer_bggr8")
+        cv::cvtColor(raw, out, cv::COLOR_BayerBG2BGR);
+    else if (msg.encoding == "bayer_rggb8")
+        cv::cvtColor(raw, out, cv::COLOR_BayerRG2BGR);
+    else if (msg.encoding == "bayer_gbrg8")
+        cv::cvtColor(raw, out, cv::COLOR_BayerGB2BGR);
+    else if (msg.encoding == "bayer_grbg8")
+        cv::cvtColor(raw, out, cv::COLOR_BayerGR2BGR);
+    else
+        out = raw.clone();   // mono8 / mono16 原样复制
+    return out;
+}
+
+struct PointStamped : net_message // geometry_msgs/PointStamped
+{
+    StdHeader header;
+    double point_x = 0, point_y = 0, point_z = 0;
+};
+
+// ---- 具体消息类型的字段读取器（按 msg_def 逐字段匹配名字）---------------
+static bool read_header(bin_reader& r, const defs_map& defs,
+                        const ros_field& f, StdHeader& h)
+{
+    const msg_def* sub = find_def(defs, f.type);
+    if (!sub) { r.ok = false; return false; }
+    for (const auto& sf : sub->fields) {
+        if (sf.name == "seq") {
+            uint32_t v;
+            if (!r.read_u32(v)) { r.ok = false; return false; }
+            h.seq = v;
+        } else if (sf.name == "stamp") {
+            int32_t s = 0, ns = 0;
+            if (!r.read_i32(s) || !r.read_i32(ns)) { r.ok = false; return false; }
+            h.stamp_sec = s;
+            h.stamp_nsec = ns;
+        } else if (sf.name == "frame_id") {
+            read_string_value(r, h.frame_id);
+        } else {
+            skip_value(r, defs, sf);
+        }
+        if (!r.ok)
+            return false;
+    }
+    return true;
+}
+
+static bool read_quaternion(bin_reader& r, const defs_map& defs, const ros_field& f,
+                            double& x, double& y, double& z, double& w)
+{
+    const msg_def* sub = find_def(defs, f.type);
+    if (!sub) { r.ok = false; return false; }
+    for (const auto& sf : sub->fields) {
+        if (sf.name == "x")       r.read_f64(x);
+        else if (sf.name == "y")  r.read_f64(y);
+        else if (sf.name == "z")  r.read_f64(z);
+        else if (sf.name == "w")  r.read_f64(w);
+        else                      skip_value(r, defs, sf);
+        if (!r.ok)
+            return false;
+    }
+    return true;
+}
+
+static bool read_vector3(bin_reader& r, const defs_map& defs, const ros_field& f,
+                         double& x, double& y, double& z)
+{
+    const msg_def* sub = find_def(defs, f.type);
+    if (!sub) { r.ok = false; return false; }
+    for (const auto& sf : sub->fields) {
+        if (sf.name == "x")       r.read_f64(x);
+        else if (sf.name == "y")  r.read_f64(y);
+        else if (sf.name == "z")  r.read_f64(z);
+        else                      skip_value(r, defs, sf);
+        if (!r.ok)
+            return false;
+    }
+    return true;
+}
+
+// ==========================================================================
+class Publisher
 {
 public:
     struct Options
@@ -225,27 +977,28 @@ public:
         double rate = 1.0;          // playback speed multiplier
         double start_offset = 0.0;  // seconds to skip from the start
         bool no_wait = false;       // disable real-time pacing
-        bool no_decode = false;     // metadata only
-        std::vector<std::string> topics;
+        std::vector<std::string> topics;  // optional publish-side filter
     };
 
-    // Decoded image payload, OpenCV-free on purpose.
-    struct image_payload
+    struct conn_entry
     {
-        bool is_compressed = false;
-        uint32_t width = 0;
-        uint32_t height = 0;
-        uint32_t step = 0;
-        bool is_bigendian = false;
-        std::string encoding;   // sensor_msgs/Image only
-        std::string format;     // sensor_msgs/CompressedImage only
-        std::vector<char> data;
+        std::string topic;
+        std::string datatype;
+        std::string msg_def;
+    };
+
+    // 单个订阅端连接：独立 socket + 该客户端声明的订阅列表。
+    struct client_conn
+    {
+        int fd = -1;
+        std::vector<std::string> subscribed;
     };
 
     bool open(const std::string& path)
     {
         if (bag_.open(path.c_str())) {
             bag_path_ = path;
+            load_connections();
             return true;
         }
         return false;
@@ -261,6 +1014,8 @@ public:
 
     const Options& options() const { return opts_; }
     void set_options(const Options& o) { opts_ = o; }
+
+    const std::vector<conn_entry>& connections() const { return connections_; }
 
     void print_metadata()
     {
@@ -289,11 +1044,199 @@ public:
             printf("  %s\n", t.to_string().c_str());
     }
 
-    // Iterate the bag in real time. on_message is called once per message
-    // right after the pacing sleep; return false from it to stop early.
-    // Returns the number of messages handed to the callback.
-    size_t play(const std::function<bool(const bag_rdr::message&)>& on_message)
+    // 自动端口发现：自基准端口起依次尝试监听，直到绑定成功。
+    // 返回 true 后调用 accept_client() 等待订阅端，实际端口见 port()。
+    bool listen()
     {
+        ignore_sigpipe();
+        for (int i = 0; i < kPortScanRange; ++i) {
+            const uint16_t try_port = (uint16_t)(kDefaultPortBase + i);
+            int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (fd < 0) {
+                perror("socket");
+                return false;
+            }
+            int on = 1;
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+
+            sockaddr_in addr;
+            std::memset(&addr, 0, sizeof(addr));
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            addr.sin_port = htons(try_port);
+            if (::bind(fd, (const sockaddr*)&addr, sizeof(addr)) < 0) {
+                // 端口被占用，关闭后尝试下一个
+                ::close(fd);
+                continue;
+            }
+            if (::listen(fd, 4) < 0) {
+                perror("listen");
+                ::close(fd);
+                return false;
+            }
+            listen_fd_ = fd;
+            port_ = try_port;
+            return true;
+        }
+        fprintf(stderr,
+                "error: no free port in range %u..%u\n",
+                (unsigned)kDefaultPortBase,
+                (unsigned)(kDefaultPortBase + kPortScanRange) - 1u);
+        return false;
+    }
+
+    uint16_t port() const { return port_; }
+    bool has_listener() const { return listen_fd_ >= 0; }
+
+    // 接受所有订阅端连接：先阻塞等第一个订阅端连入，之后在较短的空闲窗口内
+    // 继续接受更多订阅端（每个 topic 对应一个 Subscriber / 一条连接）。
+    // 返回已接受的客户端数量；失败返回 -1。
+    int accept_clients()
+    {
+        if (listen_fd_ < 0)
+            return -1;
+
+        // 1) 等待第一个订阅端（无超时：发布端本来就是等订阅端启动）
+        sockaddr_in cli;
+        socklen_t clen = sizeof(cli);
+        int first = ::accept(listen_fd_, (sockaddr*)&cli, &clen);
+        if (first < 0) {
+            perror("accept");
+            return -1;
+        }
+        printf("subscriber    : connected\n");
+        fflush(stdout);
+        if (!add_client(first)) {
+            ::close(first);
+            return -1;
+        }
+        // 立即下发该客户端的连接表，使其 connect() 马上返回，
+        // 订阅端才能接着发起下一个 topic 的连接。
+        send_connection_table_to(clients_.back());
+
+        // 2) 空闲窗口（800ms）内继续接受其余订阅端；
+        //    每接受一个也立即下发连接表。
+        while (accept_one_within(800))
+            send_connection_table_to(clients_.back());
+        return (int)clients_.size();
+    }
+
+    int client_count() const { return (int)clients_.size(); }
+
+private:
+    // 读取并解析一个客户端连接发来的 SUBSCRIBE 帧，存入 clients_。
+    // 成功返回 true（连接归 clients_ 所有），失败返回 false（调用方负责 close）。
+    bool add_client(int fd)
+    {
+        uint8_t kind = 0;
+        std::string payload;
+        if (!read_frame(fd, kind, payload) || kind != FRAME_SUBSCRIBE) {
+            fprintf(stderr, "error: expected SUBSCRIBE frame from client\n");
+            return false;
+        }
+        client_conn c;
+        c.fd = fd;
+        const char* p = payload.data();
+        size_t off = 0;
+        uint32_t ntopics = 0;
+        if (!get_u32(p, payload.size(), off, ntopics))
+            return false;
+        for (uint32_t i = 0; i < ntopics; ++i) {
+            std::string s;
+            if (!get_str(p, payload.size(), off, s))
+                return false;
+            c.subscribed.push_back(s);
+        }
+        clients_.push_back(std::move(c));
+        return true;
+    }
+
+    // 在 timeout_ms 空闲窗口内尝试接受一个新订阅端；无新连接返回 false。
+    bool accept_one_within(int timeout_ms)
+    {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(listen_fd_, &rfds);
+        struct timeval tv;
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        int s = ::select(listen_fd_ + 1, &rfds, nullptr, nullptr, &tv);
+        if (s <= 0 || !FD_ISSET(listen_fd_, &rfds))
+            return false;
+        sockaddr_in cli;
+        socklen_t clen = sizeof(cli);
+        int fd = ::accept(listen_fd_, (sockaddr*)&cli, &clen);
+        if (fd < 0)
+            return false;
+        printf("subscriber    : connected\n");
+        fflush(stdout);
+        if (!add_client(fd)) {
+            ::close(fd);
+            return false;
+        }
+        return true;
+    }
+
+public:
+
+    // 向单个客户端发送连接表（topic/datatype/msg_def）。
+    // 每个客户端只收到自己订阅过的 topic；空订阅（全部）则收全表。
+    bool send_connection_table_to(const client_conn& c)
+    {
+        if (c.fd < 0)
+            return false;
+        std::string payload;
+        std::vector<const conn_entry*> sel;
+        for (const auto& e : connections_) {
+            if (c.subscribed.empty() ||
+                std::find(c.subscribed.begin(), c.subscribed.end(), e.topic) != c.subscribed.end())
+                sel.push_back(&e);
+        }
+        put_u32(payload, (uint32_t)sel.size());
+        for (const conn_entry* e : sel) {
+            put_str(payload, e->topic);
+            put_str(payload, e->datatype);
+            put_str(payload, e->msg_def);
+        }
+        return write_frame(c.fd, FRAME_CONNECTION, payload);
+    }
+
+    // 向所有已连接的客户端发送连接表（topic/datatype/msg_def）。
+    // 每个客户端只收到自己订阅过的 topic；空订阅（全部）则收全表。
+    bool send_connection_tables()
+    {
+        bool ok = true;
+        for (const auto& c : clients_) {
+            if (c.fd < 0)
+                continue;
+            std::string payload;
+            std::vector<conn_entry*> sel;
+            for (auto& e : connections_) {
+                if (c.subscribed.empty() ||
+                    std::find(c.subscribed.begin(), c.subscribed.end(), e.topic) != c.subscribed.end())
+                    sel.push_back(&e);
+            }
+            put_u32(payload, (uint32_t)sel.size());
+            for (const conn_entry* e : sel) {
+                put_str(payload, e->topic);
+                put_str(payload, e->datatype);
+                put_str(payload, e->msg_def);
+            }
+            if (!write_frame(c.fd, FRAME_CONNECTION, payload))
+                ok = false;
+        }
+        return ok;
+    }
+
+    // 按时间线播放 bag 并向已连接客户端流式推送消息帧，结束后发送 END 帧。
+    // 返回实际发送的消息条数；-1 表示无客户端/网络错误。
+    long play()
+    {
+        if (clients_.empty()) {
+            fprintf(stderr, "error: no subscribed client connected\n");
+            return -1;
+        }
+
         bag_rdr::view view = bag_.get_view();
         if (!opts_.topics.empty())
             view.set_topics(opts_.topics);
@@ -306,7 +1249,11 @@ public:
             ? start_time() + opts_.start_offset : start_time();
         const auto wall_start = std::chrono::steady_clock::now();
 
-        size_t n = 0;
+        // ---- 实时进度：当前时间 / 结束时间 + 已发送 / 总消息数 ----
+        const long total = (long)total_messages();
+        const double end_t = end_time();
+
+        long sent = 0;
         for (const auto& msg : view) {
             if (!opts_.no_wait) {
                 double target = (msg.stamp.to_double() - play_start) / opts_.rate;
@@ -316,46 +1263,338 @@ public:
                     std::this_thread::sleep_for(
                         std::chrono::duration<double>(target - wall_now));
             }
-            if (!on_message(msg))
+
+            const std::string t = msg.topic().to_string();
+
+            // 构造一次消息载荷，广播给订阅了该 topic 的所有客户端
+            std::string payload;
+            put_u64(payload, msg.stamp.secs);
+            put_u64(payload, msg.stamp.nsecs);
+            put_str(payload, t);
+            std::string d(msg.message_data_block.data(), msg.message_data_block.size());
+            put_str(payload, d);
+
+            bool any_sent = false;
+            for (size_t i = 0; i < clients_.size(); ++i) {
+                auto& c = clients_[i];
+                if (c.fd < 0)
+                    continue;
+                // 客户端未订阅本 topic 则跳过（空订阅 = 全部）
+                if (!c.subscribed.empty() &&
+                    std::find(c.subscribed.begin(), c.subscribed.end(), t) == c.subscribed.end())
+                    continue;
+                if (write_frame(c.fd, FRAME_MESSAGE, payload)) {
+                    any_sent = true;
+                } else {
+                    ::close(c.fd);
+                    c.fd = -1;   // 客户端断开：标记并从后续广播中略过
+                }
+            }
+            if (!any_sent)
+                continue;
+            ++sent;
+
+            // ---- 实时进度：每条消息发出后立即更新「当前时间 / 结束时间」，\r 覆盖同一行 ----
+            printf("\rt=%.3f / %.3f s  %ld / %ld msgs  ",
+                   msg.stamp.to_double(), end_t, sent, total);
+            fflush(stdout);
+        }
+
+        // 结束：补最终状态并换行，避免与后续输出粘连
+        printf("\rt=%.3f / %.3f s  %ld / %ld msgs\n",
+               end_t, end_t, sent, total);
+        fflush(stdout);
+
+        for (auto& c : clients_) {
+            if (c.fd >= 0) {
+                write_frame(c.fd, FRAME_END, std::string());
+                ::close(c.fd);
+                c.fd = -1;
+            }
+        }
+        clients_.clear();
+        return sent;
+    }
+
+    void close_listener()
+    {
+        for (auto& c : clients_) {
+            if (c.fd >= 0) {
+                ::close(c.fd);
+                c.fd = -1;
+            }
+        }
+        clients_.clear();
+        if (listen_fd_ >= 0) {
+            ::close(listen_fd_);
+            listen_fd_ = -1;
+        }
+    }
+
+private:
+    void load_connections()
+    {
+        connections_.clear();
+        bag_rdr::view view = bag_.get_view();
+        view.for_each_connection([this](const bag_rdr::view::connection_data& c) {
+            conn_entry e;
+            e.topic = c.topic.to_string();
+            e.datatype = c.datatype.to_string();
+            e.msg_def = c.msg_def.to_string();
+            connections_.push_back(e);
+        });
+    }
+
+    bag_rdr bag_;
+    std::string bag_path_;
+    Options opts_;
+    int listen_fd_ = -1;
+    uint16_t port_ = 0;
+    std::vector<client_conn> clients_;
+    std::vector<conn_entry> connections_;
+};
+
+// ==========================================================================
+// 订阅端 Subscriber：TCP 连接发布端，订阅指定 topic，反序列化回调。
+// 本类完全不使用 bag_rdr 的 bag API，只处理网络帧内容。
+// ==========================================================================
+class Subscriber
+{
+public:
+    struct Options
+    {
+        // 仅接收并处理白名单 topic；空列表表示接收全部。
+        std::vector<std::string> topics;
+    };
+
+    struct image_payload
+    {
+        bool is_compressed = false;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t step = 0;
+        bool is_bigendian = false;
+        std::string encoding;   // sensor_msgs/Image only
+        std::string format;     // sensor_msgs/CompressedImage only
+        std::vector<char> data;
+    };
+
+    // 自动端口发现：从基准端口开始依次尝试握手，定位本机发布端。
+    // 无需人为指定 host / 端口号。成功返回 true，实际端口见 port()。
+    bool connect(const std::string& topic)
+    {
+        return connect(std::vector<std::string>{topic});
+    }
+
+    bool connect(const std::vector<std::string>& topics)
+    {
+        return connect(kDefaultHost, topics);
+    }
+
+    // 完整版：显式指定发布端主机。端口仍自动扫描发现。
+    bool connect(const std::string& host, const std::vector<std::string>& topics)
+    {
+        ignore_sigpipe();
+        topic_type_.clear();
+        defs_cache_.clear();
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+        for (int i = 0; i < kPortScanRange; ++i) {
+            if (try_connect_port(host, (uint16_t)(kDefaultPortBase + i), topics))
+                return true;
+        }
+        fprintf(stderr,
+                "error: no publisher found on '%s' in port range %u..%u\n",
+                host.c_str(),
+                (unsigned)kDefaultPortBase,
+                (unsigned)kDefaultPortBase + (unsigned)kPortScanRange - 1u);
+        return false;
+    }
+
+    // ROS1 风格：connect(topic, cb) 一步订阅，回调参数决定反序列化目标。
+    // 回调签名末尾参数即为该 topic 的消息结构：
+    //   on_imu0(const Imu&)           -> sensor_msgs/Imu
+    //   on_cam1(const Image&)         -> sensor_msgs/Image
+    //   on_leica(const PointStamped&) -> geometry_msgs/PointStamped
+    // connect 内部自动把 net_message 解码为对应结构后才调用上层回调函数。
+    // 之后用 is_active() / wait() 查询状态或等待接收结束。
+    template <typename MSG>
+    typename std::enable_if<!std::is_same<MSG, net_message>::value, bool>::type
+    connect(const std::string& topic,
+            bool (*cb)(const MSG&),
+            size_t cache_buffer_size = 16)
+    {
+        if (!connect(topic))
+            return false;
+
+        // 重新初始化后台接收状态
+        {
+            std::lock_guard<std::mutex> lk(q_mtx_);
+            recv_q_.clear();
+            q_closed_ = false;
+        }
+        // 回调内先把原始帧解码为该 topic 对应的消息结构，再交给上层回调
+        callback_ = [this, cb](const net_message& raw) -> bool {
+            MSG m;
+            if (!decode(raw, m)) {
+                fprintf(stderr,
+                        "warning: failed to decode '%s' (%s) payload\n",
+                        raw.topic.c_str(), raw.data_type.c_str());
+                return true;
+            }
+            return cb(m);
+        };
+        queue_cap_ = (cache_buffer_size == 0) ? 1 : cache_buffer_size;
+        active_.store(true);
+        clean_end_.store(false);
+        count_ = 0;
+        rt_ = std::thread(&Subscriber::reader_loop, this);
+        dt_ = std::thread(&Subscriber::dispatcher_loop, this);
+        return true;
+    }
+
+    // ROS1 风格：connect(topic, cb, cache_buffer_size)，
+    // 回调直接接收原始 net_message（不做结构化解码）。
+    //   topic:             要订阅的话题
+    //   cb:                每条消息到达后回调（返回 false 可中止接收）
+    //   cache_buffer_size: 回调派发前的消息缓存深度；超出的旧消息被丢弃。
+    // 之后用 is_active() / wait() 查询状态或等待接收结束。
+    bool connect(const std::string& topic,
+                 const std::function<bool(const net_message&)>& cb,
+                 size_t cache_buffer_size = 16)
+    {
+        if (!connect(topic))
+            return false;
+
+        // 重新初始化后台接收状态
+        {
+            std::lock_guard<std::mutex> lk(q_mtx_);
+            recv_q_.clear();
+            q_closed_ = false;
+        }
+        callback_ = cb;
+        queue_cap_ = (cache_buffer_size == 0) ? 1 : cache_buffer_size;
+        active_.store(true);
+        clean_end_.store(false);
+        count_ = 0;
+        rt_ = std::thread(&Subscriber::reader_loop, this);
+        dt_ = std::thread(&Subscriber::dispatcher_loop, this);
+        return true;
+    }
+
+    // 后台接收/派发是否仍在运行。
+    bool is_active() const { return active_.load(); }
+
+    // 阻塞等待后台线程结束（END 帧、对端关闭或调用 disconnect()）。
+    void wait()
+    {
+        if (rt_.joinable())
+            rt_.join();
+        if (dt_.joinable())
+            dt_.join();
+        // 后台线程全部汇合后清理缓存的连接表/消息定义（callback 已不再运行）
+        topic_type_.clear();
+        defs_cache_.clear();
+    }
+
+    // 后台模式是否正常结束（收到 END 帧），false 表示连接异常断开。
+    bool clean_end() const { return clean_end_.load(); }
+
+    // 后台模式已派发到回调的消息条数。
+    long count() const { return count_; }
+
+    // 已连接到的端口（自动发现结果）。
+    uint16_t port() const { return connected_port_; }
+
+    bool is_connected() const { return fd_ >= 0; }
+
+    void set_callback(const std::function<bool(const net_message&)>& cb) { callback_ = cb; }
+
+    // 循环接收消息帧并分发到回调，直到 END 帧或对端关闭。
+    // 返回处理的 MESSAGE 帧条数；-1 表示网络错误/协议错误。
+    long spin()
+    {
+        if (fd_ < 0)
+            return -1;
+        long n = 0;
+        while (true) {
+            net_message msg;
+            if (!recv_message(msg))
+                break;
+            if (!callback_) {
+                ++n;
+                continue;
+            }
+            if (!callback_(msg))
                 break;
             ++n;
         }
         return n;
     }
 
-    // Deserialize one message payload and print its decoded JSON text.
-    void dump_json(const bag_rdr::message& msg)
+    void disconnect()
     {
-        if (msg.message_data_block.size() == 0)
+        if (fd_ >= 0) {
+            ::shutdown(fd_, SHUT_RDWR);   // 唤醒可能阻塞在 recv 的后台读取线程
+            ::close(fd_);
+            fd_ = -1;
+        }
+        // 主动断开视为正常终止；真正的网络异常不会走到这里
+        clean_end_.store(true);
+
+        // 唤醒后台线程：不再有新消息，派发完缓存即退出。
+        // 注意：defs_cache_/topic_type_ 由 wait() 在汇合线程后清理，
+        //       避免与仍在执行的回调发生竞态。
+        {
+            std::lock_guard<std::mutex> lk(q_mtx_);
+            q_closed_ = true;
+        }
+        q_cv_.notify_all();
+    }
+
+    ~Subscriber()
+    {
+        if (fd_ >= 0)
+            disconnect();
+        wait();
+    }
+
+    // 反序列化一条消息并以 JSON 打印其结构。
+    void dump_json(const net_message& msg)
+    {
+        if (msg.data.empty())
             return;
-        const std::string type_name = msg.data_type().to_string();
-        const defs_map& defs = definitions_for(msg);
-        bin_reader r{msg.message_data_block.data(), msg.message_data_block.size()};
+        auto it = defs_cache_.find(msg.data_type);
+        if (it == defs_cache_.end())
+            return;
+        const defs_map& defs = it->second;
+        bin_reader r{msg.data.data(), msg.data.size()};
         value_node root;
-        decode_struct(r, defs, type_name, root);
+        decode_struct(r, defs, msg.data_type, root);
         print_node(root);
         if (!r.ok)
             fprintf(stderr,
                     "warning: message on '%s' ended with undecoded bytes / parse errors\n",
-                    msg.topic().to_string().c_str());
+                    msg.topic.c_str());
     }
 
-    // Extract a sensor_msgs/Image or sensor_msgs/CompressedImage payload.
-    // Returns false when the message is not a supported image type.
-    bool extract_image(const bag_rdr::message& msg, image_payload& out)
+    // 从网络消息提取传感器图像原始字节。返回 false 表示非图像类型或解析失败。
+    bool extract_image(const net_message& msg, image_payload& out)
     {
-        std::string type = msg.data_type().to_string();
-        if (type != "sensor_msgs/Image" && type != "sensor_msgs/CompressedImage")
+        auto it = defs_cache_.find(msg.data_type);
+        if (it == defs_cache_.end())
             return false;
-        const defs_map& defs = definitions_for(msg);
-        const std::string& top_type = type;
-        const msg_def* md_p = find_def(defs, top_type);
+        const defs_map& defs = it->second;
+        const msg_def* md_p = find_def(defs, msg.data_type);
         if (!md_p)
             return false;
         const msg_def& md = *md_p;
 
-        bin_reader r{msg.message_data_block.data(), msg.message_data_block.size()};
-        out.is_compressed = (type == "sensor_msgs/CompressedImage");
+        bin_reader r{msg.data.data(), msg.data.size()};
+        out = image_payload();
+        out.is_compressed = (msg.data_type == "sensor_msgs/CompressedImage");
         for (size_t i = 0; i < md.fields.size() && r.ok; ++i) {
             const ros_field& f = md.fields[i];
             if (f.name == "header") {
@@ -381,389 +1620,305 @@ public:
         return r.ok;
     }
 
+    // ---- 具体消息类型的反序列化：net_message -> struct ----
+    bool decode(const net_message& msg, Imu& out)
+    {
+        auto it = defs_cache_.find(msg.data_type);
+        if (it == defs_cache_.end())
+            return false;
+        const defs_map& defs = it->second;
+        const msg_def* md = find_def(defs, msg.data_type);
+        if (!md)
+            return false;
+
+        out = Imu();
+        out.sec = msg.sec;
+        out.nsec = msg.nsec;
+        out.topic = msg.topic;
+        out.data_type = msg.data_type;
+
+        bin_reader r{msg.data.data(), msg.data.size()};
+        for (size_t i = 0; i < md->fields.size() && r.ok; ++i) {
+            const ros_field& f = md->fields[i];
+            if (f.name == "header") {
+                read_header(r, defs, f, out.header);
+            } else if (f.name == "orientation") {
+                read_quaternion(r, defs, f, out.orientation_x, out.orientation_y,
+                                out.orientation_z, out.orientation_w);
+            } else if (f.name == "angular_velocity") {
+                read_vector3(r, defs, f, out.angular_velocity_x,
+                             out.angular_velocity_y, out.angular_velocity_z);
+            } else if (f.name == "linear_acceleration") {
+                read_vector3(r, defs, f, out.linear_acceleration_x,
+                             out.linear_acceleration_y, out.linear_acceleration_z);
+            } else {
+                skip_value(r, defs, f);
+            }
+        }
+        return r.ok;
+    }
+
+    bool decode(const net_message& msg, Image& out)
+    {
+        auto it = defs_cache_.find(msg.data_type);
+        if (it == defs_cache_.end())
+            return false;
+        const defs_map& defs = it->second;
+        const msg_def* md = find_def(defs, msg.data_type);
+        if (!md)
+            return false;
+
+        out = Image();
+        out.sec = msg.sec;
+        out.nsec = msg.nsec;
+        out.topic = msg.topic;
+        out.data_type = msg.data_type;
+
+        bin_reader r{msg.data.data(), msg.data.size()};
+        for (size_t i = 0; i < md->fields.size() && r.ok; ++i) {
+            const ros_field& f = md->fields[i];
+            if (f.name == "header") {
+                read_header(r, defs, f, out.header);
+            } else if (f.name == "height") {
+                uint32_t v;
+                if (!r.read_u32(v)) { r.ok = false; break; }
+                out.height = v;
+            } else if (f.name == "width") {
+                uint32_t v;
+                if (!r.read_u32(v)) { r.ok = false; break; }
+                out.width = v;
+            } else if (f.name == "encoding") {
+                read_string_value(r, out.encoding);
+            } else if (f.name == "is_bigendian") {
+                uint8_t v;
+                if (!r.read_u8(v)) { r.ok = false; break; }
+                out.is_bigendian = (v != 0);
+            } else if (f.name == "step") {
+                uint32_t v;
+                if (!r.read_u32(v)) { r.ok = false; break; }
+                out.step = v;
+            } else if (f.name == "data") {
+                read_bytes_value(r, f, out.data);
+            } else {
+                skip_value(r, defs, f);
+            }
+        }
+        return r.ok;
+    }
+
+    bool decode(const net_message& msg, PointStamped& out)
+    {
+        auto it = defs_cache_.find(msg.data_type);
+        if (it == defs_cache_.end())
+            return false;
+        const defs_map& defs = it->second;
+        const msg_def* md = find_def(defs, msg.data_type);
+        if (!md)
+            return false;
+
+        out = PointStamped();
+        out.sec = msg.sec;
+        out.nsec = msg.nsec;
+        out.topic = msg.topic;
+        out.data_type = msg.data_type;
+
+        bin_reader r{msg.data.data(), msg.data.size()};
+        for (size_t i = 0; i < md->fields.size() && r.ok; ++i) {
+            const ros_field& f = md->fields[i];
+            if (f.name == "header") {
+                read_header(r, defs, f, out.header);
+            } else if (f.name == "point") {
+                read_vector3(r, defs, f, out.point_x, out.point_y, out.point_z);
+            } else {
+                skip_value(r, defs, f);
+            }
+        }
+        return r.ok;
+    }
+
 private:
-    // ---- defs cache ---------------------------------------------------------
-    const defs_map& definitions_for(const bag_rdr::message& msg)
+    // 与单个端口完成 TCP 连接 + SUBSCRIBE/CONNECTION 握手。
+    // 失败时静默关闭连接并返回 false（用于端口扫描）；
+    // 成功时占用 fd_ 并记录 connected_port_。
+    bool try_connect_port(const std::string& host, uint16_t port,
+                          const std::vector<std::string>& topics)
     {
-        std::string type = msg.data_type().to_string();
-        auto it = defs_cache_.find(type);
-        if (it == defs_cache_.end()) {
-            defs_map parsed;
-            parse_all_definitions(msg.message_definition().to_string(), type, parsed);
-            it = defs_cache_.emplace(type, std::move(parsed)).first;
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            perror("socket");
+            return false;
         }
-        return it->second;
-    }
+        // 握手设置 2s 超时：扫描到非本协议端口时避免无限阻塞
+        struct timeval tv;
+        tv.tv_sec = 2;
+        tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    // ---- msg definition parsing ---------------------------------------------
-    static void split_msg_parts(const std::string& text, std::vector<std::string>& parts)
-    {
-        std::string cur;
-        size_t n = text.size();
-        size_t i = 0;
-        while (i < n) {
-            size_t j = text.find('\n', i);
-            if (j == std::string::npos)
-                j = n;
-            std::string line = text.substr(i, j - i);
-            if (!line.empty() && line.back() == '\r')
-                line.pop_back();
-            bool is_sep = line.size() >= 10
-                       && line.find_first_not_of('=') == std::string::npos;
-            if (is_sep) {
-                if (!cur.empty()) {
-                    parts.push_back(cur);
-                    cur.clear();
-                }
-            } else {
-                cur += line;
-                cur += '\n';
+        sockaddr_in addr;
+        std::memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+            struct hostent* he = gethostbyname(host.c_str());
+            if (!he) {
+                ::close(fd);
+                return false;
             }
-            i = j + 1;
+            std::memcpy(&addr.sin_addr, he->h_addr, he->h_length);
         }
-        if (!cur.empty())
-            parts.push_back(cur);
-    }
 
-    static void parse_msg_part(const std::string& part, msg_def& md)
-    {
-        size_t n = part.size();
-        size_t i = 0;
-        while (i < n) {
-            size_t j = part.find('\n', i);
-            if (j == std::string::npos)
-                j = n;
-            std::string line = part.substr(i, j - i);
-            i = j + 1;
+        if (::connect(fd, (const sockaddr*)&addr, sizeof(addr)) < 0) {
+            ::close(fd);
+            return false;
+        }
 
-            size_t hash = line.find('#');
-            if (hash != std::string::npos)
-                line = line.substr(0, hash);
-            size_t b = line.find_first_not_of(" \t\r");
-            if (b == std::string::npos)
-                continue;
-            size_t e = line.find_last_not_of(" \t\r");
-            line = line.substr(b, e - b + 1);
-            if (line.empty())
-                continue;
+        // 发送 SUBSCRIBE 帧：u32 count + 若干 u32 len/topic
+        std::string payload;
+        put_u32(payload, (uint32_t)topics.size());
+        for (const auto& t : topics)
+            put_str(payload, t);
+        if (!write_frame(fd, FRAME_SUBSCRIBE, payload)) {
+            ::close(fd);
+            return false;
+        }
 
-            size_t ws = line.find_first_of(" \t");
-            std::string type_spec = (ws == std::string::npos) ? line : line.substr(0, ws);
-            std::string rest      = (ws == std::string::npos) ? ""   : line.substr(ws);
-            size_t nb = rest.find_first_not_of(" \t");
-            std::string name = (nb == std::string::npos) ? "" : rest.substr(nb);
+        // 接收 CONNECTION 帧：连接表（topic/datatype/msg_def）
+        uint8_t kind = 0;
+        std::string conn;
+        if (!read_frame(fd, kind, conn) || kind != FRAME_CONNECTION) {
+            ::close(fd);
+            return false;
+        }
 
-            if (name.empty() || name.find('=') != std::string::npos)
-                continue;
-
-            ros_field f;
-            size_t br = type_spec.find('[');
-            if (br != std::string::npos) {
-                if (type_spec.back() != ']')
-                    continue;
-                f.is_array = true;
-                std::string cnt = type_spec.substr(br + 1, type_spec.size() - br - 2);
-                f.is_fixed_array = !cnt.empty();
-                if (f.is_fixed_array)
-                    f.fixed_len = (int)strtol(cnt.c_str(), nullptr, 10);
-                f.type = type_spec.substr(0, br);
-            } else {
-                f.type = type_spec;
+        const char* p = conn.data();
+        size_t off = 0;
+        uint32_t nconn = 0;
+        if (!get_u32(p, conn.size(), off, nconn)) {
+            ::close(fd);
+            return false;
+        }
+        for (uint32_t i = 0; i < nconn; ++i) {
+            std::string topic, datatype, msg_def;
+            if (!get_str(p, conn.size(), off, topic) ||
+                !get_str(p, conn.size(), off, datatype) ||
+                !get_str(p, conn.size(), off, msg_def)) {
+                ::close(fd);
+                return false;
             }
-            f.name = name;
-            md.fields.push_back(f);
-        }
-    }
-
-    static void parse_all_definitions(const std::string& text,
-                                      const std::string& top_name,
-                                      defs_map& defs)
-    {
-        std::vector<std::string> parts;
-        split_msg_parts(text, parts);
-        for (size_t pid = 0; pid < parts.size(); ++pid) {
-            std::string part      = parts[pid];
-            std::string part_name = (pid == 0) ? top_name : "";
-            if (part.compare(0, 5, "MSG: ") == 0) {
-                size_t nl = part.find('\n');
-                part_name = part.substr(5, (nl == std::string::npos) ? std::string::npos : nl - 5);
-                part      = (nl == std::string::npos) ? std::string() : part.substr(nl + 1);
-            }
-            if (part_name.empty())
-                continue;
-            msg_def md;
-            md.name = part_name;
-            parse_msg_part(part, md);
-            defs[part_name] = md;
-        }
-    }
-
-    // ---- decoding helpers ---------------------------------------------------
-    static void json_escape_print(const char* data, size_t len)
-    {
-        putchar('"');
-        for (size_t i = 0; i < len; ++i) {
-            unsigned char c = (unsigned char)data[i];
-            switch (c) {
-                case '"':  fputs("\\\"", stdout); break;
-                case '\\': fputs("\\\\", stdout); break;
-                case '\n': fputs("\\n", stdout);  break;
-                case '\r': fputs("\\r", stdout);  break;
-                case '\t': fputs("\\t", stdout);  break;
-                default:
-                    if (c < 0x20)
-                        printf("\\u%04x", (unsigned)c);
-                    else
-                        putchar(c);
-            }
-        }
-        putchar('"');
-    }
-
-    static void decode_value(bin_reader& r, const defs_map& defs,
-                             const std::string& type, value_node& out)
-    {
-        const std::string base = type;
-        if (is_primitive(base)) {
-            decode_scalar(r, base, out);
-        } else {
-            decode_struct(r, defs, base, out);
-        }
-    }
-
-    static void decode_scalar(bin_reader& r, const std::string& type, value_node& out)
-    {
-        if (type == "bool") {
-            uint8_t v; if (r.read_u8(v)) { out.kind = value_node::FLAG; out.flag = (v != 0); }
-        } else if (type == "int8" || type == "byte") {
-            int8_t v; if (r.read_i8(v)) { out.kind = value_node::NUM; out.num = (double)(int)v; }
-        } else if (type == "char" || type == "uint8") {
-            uint8_t v; if (r.read_u8(v)) { out.kind = value_node::NUM; out.num = (double)(unsigned)v; }
-        } else if (type == "int16") {
-            int16_t v; if (r.read_i16(v)) { out.kind = value_node::NUM; out.num = v; }
-        } else if (type == "uint16") {
-            uint16_t v; if (r.read_u16(v)) { out.kind = value_node::NUM; out.num = v; }
-        } else if (type == "int32") {
-            int32_t v; if (r.read_i32(v)) { out.kind = value_node::NUM; out.num = v; }
-        } else if (type == "uint32") {
-            uint32_t v; if (r.read_u32(v)) { out.kind = value_node::NUM; out.num = v; }
-        } else if (type == "int64") {
-            int64_t v; if (r.read_i64(v)) { out.kind = value_node::NUM; out.num = (double)v; }
-        } else if (type == "uint64") {
-            uint64_t v; if (r.read_u64(v)) { out.kind = value_node::NUM; out.num = (double)v; }
-        } else if (type == "float32") {
-            float v; if (r.read_f32(v)) { out.kind = value_node::NUM; out.num = v; }
-        } else if (type == "float64") {
-            double v; if (r.read_f64(v)) { out.kind = value_node::NUM; out.num = v; }
-        } else if (type == "string") {
-            uint32_t len;
-            if (!r.read_u32(len)) { r.ok = false; return; }
-            if (len > r.remaining()) { r.ok = false; return; }
-            const char* s;
-            if (r.read_raw(&s, len)) {
-                out.kind = value_node::STRING;
-                out.str.assign(s, len);
-            }
-        } else if (type == "time" || type == "duration") {
-            int32_t sec = 0, nsec = 0;
-            r.read_i32(sec);
-            r.read_i32(nsec);
-            out.kind = value_node::TIMEV;
-            out.isec = sec;
-            out.insec = nsec;
-        }
-    }
-
-    static void decode_field(bin_reader& r, const defs_map& defs,
-                             const ros_field& f, value_node& out)
-    {
-        if (!f.is_array) {
-            decode_value(r, defs, f.type, out);
-            return;
-        }
-
-        uint32_t count = 0;
-        if (f.is_fixed_array) {
-            count = (uint32_t)f.fixed_len;
-        } else {
-            uint32_t c;
-            if (!r.read_u32(c)) { out.kind = value_node::NUL; return; }
-            count = c;
-        }
-        if (count > r.remaining()) {
-            if (r.ok)
-                fprintf(stderr, "warning: array '%s[%u]' length exceeds remaining bytes\n",
-                        f.name.c_str(), count);
-            r.ok = false;
-            out.kind = value_node::NUL;
-            return;
-        }
-        if (count == 0) {
-            out.kind = value_node::ARRAY;
-            return;
-        }
-
-        if (f.type == "uint8" || f.type == "char" || f.type == "int8") {
-            // byte array -> keep raw bytes for image payloads / hex preview
-            const char* s;
-            if (r.read_raw(&s, count)) {
-                out.kind = value_node::BYTES;
-                out.str.assign(s, count);
-            }
-            return;
-        }
-
-        const uint32_t max_elements = 1024;
-        if (count > max_elements) {
-            out.kind = value_node::ARRAY;
-            out.skipped = count;
-            // skip the payload so a later summary offset stays consistent
-            if (is_primitive(f.type)) {
-                size_t el = (f.type == "time" || f.type == "duration") ? 8 : primitive_size(f.type);
-                for (uint32_t i = 0; i < count; ++i) {
-                    if (f.type == "string") {
-                        uint32_t len;
-                        if (!r.read_u32(len)) { r.ok = false; return; }
-                        r.skip(len);
-                    } else if (f.type == "time" || f.type == "duration") {
-                        r.skip(8);
-                    } else {
-                        r.skip(el);
-                    }
-                    if (!r.ok) return;
-                }
-                return;
-            } else {
-                r.ok = false;
-                return;
+            topic_type_[topic] = datatype;
+            // 同一个 datatype 只解析一次定义
+            if (defs_cache_.find(datatype) == defs_cache_.end()) {
+                defs_map parsed;
+                parse_all_definitions(msg_def, datatype, parsed);
+                defs_cache_[datatype] = std::move(parsed);
             }
         }
 
-        out.kind = value_node::ARRAY;
-        out.arr.reserve(count);
-        for (uint32_t i = 0; i < count; ++i) {
-            value_node elem;
-            decode_value(r, defs, f.type, elem);
-            out.arr.push_back(std::move(elem));
-            if (!r.ok)
-                break;
-        }
+        // 握手完成：取消握手超时，恢复默认阻塞读
+        tv.tv_sec = 0;
+        tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+        fd_ = fd;
+        connected_port_ = port;
+        printf("connected     : %s:%u\n", host.c_str(), port);
+        printf("connections   : %zu negotiated\n\n", topic_type_.size());
+        return true;
     }
 
-    static void decode_struct(bin_reader& r, const defs_map& defs,
-                              const std::string& type, value_node& out)
+    // 读取并解析一条 MESSAGE 帧。返回 false 表示 END 帧、对端关闭或协议错误。
+    bool recv_message(net_message& msg)
     {
-        const msg_def* md = find_def(defs, type);
-        if (!md || md->fields.empty()) {
-            out.kind = value_node::OBJECT;
-            value_node unk;
-            unk.kind = value_node::STRING;
-            unk.str = type;
-            out.obj.push_back({"__unknown_type__", std::move(unk)});
-            value_node und;
-            und.kind = value_node::NUM;
-            und.num = (double)r.remaining();
-            out.obj.push_back({"__undecoded_bytes__", std::move(und)});
-            r.ok = false;
-            return;
+        uint8_t kind = 0;
+        std::string payload;
+        if (!read_frame(fd_, kind, payload))
+            return false;   // 对端关闭或读错误
+        if (kind == FRAME_END) {
+            clean_end_.store(true);
+            return false;   // 正常结束
         }
-        out.kind = value_node::OBJECT;
-        for (const auto& f : md->fields) {
-            value_node field_node;
-            decode_field(r, defs, f, field_node);
-            if (!r.ok)
-                break;
-            out.obj.push_back({f.name, std::move(field_node)});
+        if (kind != FRAME_MESSAGE)
+            return false;   // 未知帧类型 -> 协议错误
+
+        const char* p = payload.data();
+        size_t off = 0;
+        std::string raw;
+        if (!get_u64(p, payload.size(), off, msg.sec) ||
+            !get_u64(p, payload.size(), off, msg.nsec) ||
+            !get_str(p, payload.size(), off, msg.topic) ||
+            !get_str(p, payload.size(), off, raw)) {
+            fprintf(stderr, "error: malformed MESSAGE frame from publisher\n");
+            return false;
         }
+        msg.data.assign(raw.begin(), raw.end());
+
+        auto it = topic_type_.find(msg.topic);
+        if (it != topic_type_.end())
+            msg.data_type = it->second;
+        return true;
     }
 
-    static void print_node(const value_node& v)
+    // 后台接收线程：读帧并放入有界缓存队列（cache_buffer_size 深度）。
+    void reader_loop()
     {
-        switch (v.kind) {
-            case value_node::NUL:
-                fputs("null", stdout);
+        while (true) {
+            net_message msg;
+            if (!recv_message(msg))
                 break;
-            case value_node::NUM:
-                printf("%.17g", (double)v.num);
-                break;
-            case value_node::FLAG:
-                fputs(v.flag ? "true" : "false", stdout);
-                break;
-            case value_node::STRING:
-                json_escape_print(v.str.data(), v.str.size());
-                break;
-            case value_node::TIMEV:
-                printf("{\"sec\":%lld,\"nsec\":%lld}",
-                       (long long)v.isec, (long long)v.insec);
-                break;
-            case value_node::BYTES: {
-                fputs("\"0x", stdout);
-                size_t shown = (v.str.size() < 64) ? v.str.size() : 64;
-                for (size_t i = 0; i < shown; ++i)
-                    printf("%02x", (unsigned char)v.str[i]);
-                if (v.str.size() > shown)
-                    fputs("...", stdout);
-                printf("\" (%zu bytes)", v.str.size());
-                break;
-            }
-            case value_node::ARRAY:
-                if (v.skipped > 0) {
-                    printf("[.. %ld elements, skipped ..]", v.skipped);
+            {
+                std::unique_lock<std::mutex> lk(q_mtx_);
+                if (q_closed_)
                     break;
-                }
-                putchar('[');
-                for (size_t i = 0; i < v.arr.size(); ++i) {
-                    if (i)
-                        fputs(", ", stdout);
-                    print_node(v.arr[i]);
-                }
-                putchar(']');
-                break;
-            case value_node::OBJECT:
-                putchar('{');
-                for (size_t i = 0; i < v.obj.size(); ++i) {
-                    if (i)
-                        fputs(", ", stdout);
-                    json_escape_print(v.obj[i].first.data(), v.obj[i].first.size());
-                    fputs(": ", stdout);
-                    print_node(v.obj[i].second);
-                }
-                putchar('}');
-                break;
+                if (recv_q_.size() >= queue_cap_)
+                    recv_q_.pop_front();      // 缓存满：丢弃最旧
+                recv_q_.push_back(std::move(msg));
+            }
+            q_cv_.notify_one();
         }
-    }
-
-    // ---- image field readers -------------------------------------------------
-    static void read_string_value(bin_reader& r, std::string& out)
-    {
-        uint32_t len;
-        if (!r.read_u32(len)) { r.ok = false; return; }
-        if (len > r.remaining()) { r.ok = false; return; }
-        const char* s;
-        if (r.read_raw(&s, len))
-            out.assign(s, len);
-    }
-
-    static void read_bytes_value(bin_reader& r, const ros_field& f, std::vector<char>& out)
-    {
-        uint32_t count = 0;
-        if (f.is_fixed_array) {
-            count = (uint32_t)f.fixed_len;
-        } else {
-            uint32_t c;
-            if (!r.read_u32(c)) { r.ok = false; return; }
-            count = c;
+        {
+            std::lock_guard<std::mutex> lk(q_mtx_);
+            q_closed_ = true;
         }
-        if (count > r.remaining()) { r.ok = false; return; }
-        const char* s;
-        if (r.read_raw(&s, count))
-            out.assign(s, s + count);
+        q_cv_.notify_all();
     }
 
-    bag_rdr bag_;
-    std::string bag_path_;
-    Options opts_;
-    std::map<std::string, defs_map> defs_cache_;
+    // 后台派发线程：从缓存取出消息并调用回调。
+    void dispatcher_loop()
+    {
+        while (true) {
+            net_message msg;
+            {
+                std::unique_lock<std::mutex> lk(q_mtx_);
+                q_cv_.wait(lk, [this] { return q_closed_ || !recv_q_.empty(); });
+                if (recv_q_.empty() && q_closed_)
+                    break;
+                msg = std::move(recv_q_.front());
+                recv_q_.pop_front();
+            }
+            if (!callback_ || !callback_(msg))
+                break;
+            count_.fetch_add(1, std::memory_order_relaxed);
+        }
+        active_.store(false);
+    }
+
+    int fd_ = -1;
+    uint16_t connected_port_ = 0;
+    std::map<std::string, std::string> topic_type_;   // topic -> datatype
+    std::map<std::string, defs_map> defs_cache_;      // datatype -> parsed defs
+    std::function<bool(const net_message&)> callback_;
+
+    // ---- ROS1 风格后台订阅（connect(topic, cb, cap) 自动使用） ----
+    std::thread rt_;                      // 接收线程
+    std::thread dt_;                      // 派发线程
+    std::mutex q_mtx_;
+    std::condition_variable q_cv_;
+    std::deque<net_message> recv_q_;      // 有界消息队列
+    size_t queue_cap_ = 16;               // cache_buffer_size
+    bool q_closed_ = true;                // 队列是否已关闭（默认未运行）
+    std::atomic<bool> active_{false};     // 后台线程是否存活
+    std::atomic<long> count_{0};          // 已派发消息条数
+    std::atomic<bool> clean_end_{false};  // 是否正常收到 END 帧
 };
 
 } // namespace bag_player
