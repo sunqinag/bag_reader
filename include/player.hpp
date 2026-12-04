@@ -630,6 +630,10 @@ static const uint32_t NET_MAGIC = 0x31474142;   // "BAG1" little-endian
 static const uint16_t kDefaultPortBase = 11411;
 static const int      kPortScanRange   = 64;
 
+// 订阅端等待发布端时的重试间隔（毫秒）。找不到发布端就按此节奏持续探测，
+// 配合 accept_clients() 的阻塞等待，实现发布/订阅双方互相等待。
+static const int      kConnectRetryIntervalMs = 500;
+
 // Subscriber 默认连接本机发布端；无需人为指定 host。
 static const char     kDefaultHost[]   = "127.0.0.1";
 
@@ -1110,8 +1114,8 @@ public:
             ::close(first);
             return -1;
         }
-        // 立即下发该客户端的连接表，使其 connect() 马上返回，
-        // 订阅端才能接着发起下一个 topic 的连接。
+        // 立即下发该客户端的连接表，使其 subscribe() 马上返回，
+        // 订阅端才能接着发起下一个 topic 的订阅。
         send_connection_table_to(clients_.back());
 
         // 2) 空闲窗口（800ms）内继续接受其余订阅端；
@@ -1381,52 +1385,88 @@ public:
 
     // 自动端口发现：从基准端口开始依次尝试握手，定位本机发布端。
     // 无需人为指定 host / 端口号。成功返回 true，实际端口见 port()。
-    bool connect(const std::string& topic)
+    bool subscribe(const std::string& topic)
     {
-        return connect(std::vector<std::string>{topic});
+        return subscribe(std::vector<std::string>{topic});
     }
 
-    bool connect(const std::vector<std::string>& topics)
+    bool subscribe(const std::vector<std::string>& topics)
     {
-        return connect(kDefaultHost, topics);
+        return subscribe(kDefaultHost, topics);
     }
 
     // 完整版：显式指定发布端主机。端口仍自动扫描发现。
-    bool connect(const std::string& host, const std::vector<std::string>& topics)
+    // 发布端未启动（或中途退出）时，本函数会阻塞等待：以 kConnectRetryInterval
+    // 间隔反复扫描端口范围，直到成功连上或 wait_timeout_sec 到期。
+    //   wait_timeout_sec <= 0  无限期等待（默认），实现发布/订阅双向等待。
+    //   wait_timeout_sec >  0  最多等待这么多秒，超时返回 false。
+    // 成功返回 true，实际端口见 port()。
+    bool subscribe(const std::string& host, const std::vector<std::string>& topics,
+                   double wait_timeout_sec = 0.0)
     {
         ignore_sigpipe();
-        topic_type_.clear();
-        defs_cache_.clear();
-        if (fd_ >= 0) {
-            ::close(fd_);
-            fd_ = -1;
+        const auto wait_start = std::chrono::steady_clock::now();
+        auto last_retry_log_ = std::chrono::steady_clock::now();
+        for (;;) {
+            topic_type_.clear();
+            defs_cache_.clear();
+            if (fd_ >= 0) {
+                ::close(fd_);
+                fd_ = -1;
+            }
+            for (int i = 0; i < kPortScanRange; ++i) {
+                if (try_connect_port(host, (uint16_t)(kDefaultPortBase + i), topics))
+                    return true;
+            }
+
+            if (wait_timeout_sec > 0.0) {
+                const double elapsed =
+                    std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - wait_start).count();
+                if (elapsed >= wait_timeout_sec) {
+                    fprintf(stderr,
+                            "error: no publisher found on '%s' in port range %u..%u "
+                            "(waited %.0fs)\n",
+                            host.c_str(),
+                            (unsigned)kDefaultPortBase,
+                            (unsigned)kDefaultPortBase + (unsigned)kPortScanRange - 1u,
+                            elapsed);
+                    return false;
+                }
+            }
+
+            // 尚未找到发布端：限频提示后休眠，下一轮继续探测（无数据就一直等着）。
+            const double next_log_ms = 2000.0;   // 提示间隔 2s，避免刷屏
+            const double since_last_s =
+                std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - last_retry_log_).count();
+            if (since_last_s * 1000.0 >= next_log_ms) {
+                fprintf(stderr,
+                        "no publisher yet on '%s' (port range %u..%u), retrying...\n",
+                        host.c_str(),
+                        (unsigned)kDefaultPortBase,
+                        (unsigned)kDefaultPortBase + (unsigned)kPortScanRange - 1u);
+                last_retry_log_ = std::chrono::steady_clock::now();
+            }
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(kConnectRetryIntervalMs));
         }
-        for (int i = 0; i < kPortScanRange; ++i) {
-            if (try_connect_port(host, (uint16_t)(kDefaultPortBase + i), topics))
-                return true;
-        }
-        fprintf(stderr,
-                "error: no publisher found on '%s' in port range %u..%u\n",
-                host.c_str(),
-                (unsigned)kDefaultPortBase,
-                (unsigned)kDefaultPortBase + (unsigned)kPortScanRange - 1u);
-        return false;
     }
 
-    // ROS1 风格：connect(topic, cb) 一步订阅，回调参数决定反序列化目标。
+    // ROS1 风格：subscribe(topic, cb) 一步订阅，回调参数决定反序列化目标。
     // 回调签名末尾参数即为该 topic 的消息结构：
     //   on_imu0(const Imu&)           -> sensor_msgs/Imu
     //   on_cam1(const Image&)         -> sensor_msgs/Image
     //   on_leica(const PointStamped&) -> geometry_msgs/PointStamped
-    // connect 内部自动把 net_message 解码为对应结构后才调用上层回调函数。
+    // subscribe 内部自动把 net_message 解码为对应结构后才调用上层回调函数。
     // 之后用 is_active() / wait() 查询状态或等待接收结束。
     template <typename MSG>
     typename std::enable_if<!std::is_same<MSG, net_message>::value, bool>::type
-    connect(const std::string& topic,
-            bool (*cb)(const MSG&),
-            size_t cache_buffer_size = 16)
+    subscribe(const std::string& topic,
+              bool (*cb)(const MSG&),
+              size_t cache_buffer_size = 16)
     {
-        if (!connect(topic))
+        if (!subscribe(topic))
             return false;
 
         // 重新初始化后台接收状态
@@ -1455,17 +1495,17 @@ public:
         return true;
     }
 
-    // ROS1 风格：connect(topic, cb, cache_buffer_size)，
+    // ROS1 风格：subscribe(topic, cb, cache_buffer_size)，
     // 回调直接接收原始 net_message（不做结构化解码）。
     //   topic:             要订阅的话题
     //   cb:                每条消息到达后回调（返回 false 可中止接收）
     //   cache_buffer_size: 回调派发前的消息缓存深度；超出的旧消息被丢弃。
     // 之后用 is_active() / wait() 查询状态或等待接收结束。
-    bool connect(const std::string& topic,
-                 const std::function<bool(const net_message&)>& cb,
-                 size_t cache_buffer_size = 16)
+    bool subscribe(const std::string& topic,
+                   const std::function<bool(const net_message&)>& cb,
+                   size_t cache_buffer_size = 16)
     {
-        if (!connect(topic))
+        if (!subscribe(topic))
             return false;
 
         // 重新初始化后台接收状态
@@ -1908,7 +1948,7 @@ private:
     std::map<std::string, defs_map> defs_cache_;      // datatype -> parsed defs
     std::function<bool(const net_message&)> callback_;
 
-    // ---- ROS1 风格后台订阅（connect(topic, cb, cap) 自动使用） ----
+    //    ---- ROS1 风格后台订阅（subscribe(topic, cb, cap) 自动使用） ----
     std::thread rt_;                      // 接收线程
     std::thread dt_;                      // 派发线程
     std::mutex q_mtx_;
