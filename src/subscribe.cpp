@@ -4,25 +4,31 @@
 // 完全模仿 ROS1 的订阅写法：
 //   Subscriber sub;                       // ① 先建订阅器
 //   sub.subscribe(topic, callback_func);  // ② 一步完成订阅
-// callback_func 为外部实现的回调函数（on_imu0 / on_cam1 / on_cam0 / on_leica）。
-// subscribe 根据回调参数类型自动把原始 net_message 解码为对应的消息结构：
-//   on_imu0(const Imu&)           -> /imu0           (sensor_msgs/Imu)
-//   on_cam1(const Image&)         -> /cam1/image_raw (sensor_msgs/Image)
-//   on_cam0(const Image&)         -> /cam0/image_raw (sensor_msgs/Image)
-//   on_leica(const PointStamped&) -> /leica/position (geometry_msgs/PointStamped)
+// callback_func 为外部实现的回调函数。subscribe 根据回调参数类型自动把原始
+// net_message 解码为对应的消息结构：
+//   on_imu0(const Imu&)           -> /imu/data                 (sensor_msgs/Imu)
+//   on_cam1(const Image&)         -> /zed2/camera/left/image_raw  (sensor_msgs/Image)
+//   on_cam0(const Image&)         -> /zed2/camera/right/image_raw (sensor_msgs/Image)
+//   on_leica(const PointStamped&) -> /leica/position            (geometry_msgs/PointStamped)
+//   on_cloud(const PointCloud2&)  -> /velodyne_points           (sensor_msgs/PointCloud2)
 // subscribe 内部自动完成 TCP 握手 + 后台接收线程 + 消息缓存 + 解码 + 回调派发，
 // 调用方无需创建/join 任何线程，等待须用 sub.wait()。
 //
 //   - 图像 topic 用 OpenCV 可视化
+//   - 点云 topic 转为 pcl::PointCloud<pcl::PointXYZ> 后用 PCLVisualizer 实时渲染
 //   - 其余 topic 打印消息元信息 + 结构字段
 //
 // Usage:
 //   bag_subscriber
 //
-// 无需任何参数：自动连接本机发布端（host 与端口均由 Subscriber 内部发现），
+// 无需端口/主机参数：自动连接本机发布端（host 与端口均由 Subscriber 内部发现），
 // 端口号从 11411 起逐端口探测握手定位，全程无需人为配置。
+// 点云订阅话题固定为 /velodyne_points，同四个固定话题一样采用显式写法；
+// 点数据按 PointField 布局解析成 pcl::PointCloud<pcl::PointXYZ>，并在
+// PCL 查看器窗口中实时显示（需编译时启用 PCL + VTK，见 CMakeLists 中
+// BAG_PLAYER_HAVE_PCL_VIZ）。
 //
-// 本文件是四个话题的显式 demo：不借助结构体/数组/循环/包装函数，直接在
+// 本文件是多个话题的显式 demo：不借助结构体/数组/循环/包装函数，直接在
 // main 里逐个调用 sub.subscribe(topic, callback_func) 完成订阅。
 // 由于回调是外部自由函数，订阅器、计数器、渲染上下文统一为文件内静态变量。
 
@@ -30,13 +36,18 @@
 
 #include <opencv2/opencv.hpp>
 
+#ifdef BAG_PLAYER_HAVE_PCL_VIZ
+#include <pcl/visualization/pcl_visualizer.h>
+#endif
+
 #include <cstdio>
 #include <cstdlib>
+#include <cfloat>
 #include <map>
 #include <mutex>
 #include <string>
 
-// ---- 文件内静态状态：四个订阅器、四组计数器、共享渲染上下文 ----
+// ---- 文件内静态状态：四个固定订阅器、计数器、共享渲染上下文 ----
 static bag_player::Subscriber imu0_sub;   // /imu0           订阅器
 static bag_player::Subscriber cam1_sub;   // /cam1/image_raw 订阅器
 static bag_player::Subscriber cam0_sub;   // /cam0/image_raw 订阅器
@@ -111,49 +122,164 @@ static bool on_leica(const bag_player::PointStamped& msg)
     return true;
 }
 
-int main(int argc, char** argv)
+// ---- 点云订阅与渲染状态（仅当编译时启用 PCL + VTK）----
+#ifdef BAG_PLAYER_HAVE_PCL_VIZ
+
+// 点云也采用显式写法：一个静态订阅器 + 一个静态查看器。
+static bag_player::Subscriber cloud_sub;        // 点云话题订阅器
+static pcl::visualization::PCLVisualizer::Ptr cloud_viewer;  // 仅主线程使用
+static pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_latest;     // 后台线程写、主线程读
+static std::mutex cloud_mtx;                     // cloud_latest 的访问锁
+static long n_cloud = 0;                         // 收到点云消息数
+static bool cloud_framed = false;                // 首帧有效点云是否已对准视角
+
+// 点云回调：msg 已由 decode 自动解析为 PointCloud2；这里按 PointField 布局
+// 提取 XYZ 并转成 pcl::PointCloud<pcl::PointXYZ>，交给主线程的查看器更新。
+static bool on_cloud(const bag_player::PointCloud2& msg)
 {
-    if (argc > 1) {
-        fprintf(stderr,
-                "warning: %s takes no arguments (host/port are auto-discovered), "
-                "ignoring '%s'\n", argv[0], argv[1]);
+    pcl::PointCloud<pcl::PointXYZ>::Ptr converted(new pcl::PointCloud<pcl::PointXYZ>);
+    size_t pts = bag_player::to_pcl_cloud(msg, *converted);
+    {
+        std::lock_guard<std::mutex> lk(cloud_mtx);
+        cloud_latest.swap(converted);
     }
 
+    ++n_cloud;
+    {
+        std::lock_guard<std::mutex> lk(ctx.print_mtx);
+        // 打印解析出的有效点数 + XYZ 坐标范围（帮助判断视角/坐标异常）
+        if (pts == 0) {
+            printf("t=%.9f %-16s %-28s points=%zu (total=%u)\n",
+                   (double)msg.sec + (double)msg.nsec * 1e-9,
+                   msg.topic.c_str(), msg.data_type.c_str(), pts,
+                   (unsigned)(msg.height * msg.width));
+        } else {
+            float mn[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
+            float mx[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+            const pcl::PointCloud<pcl::PointXYZ>& cl = *cloud_latest;
+            for (size_t i = 0; i < cl.size(); ++i) {
+                const float px = cl[i].x, py = cl[i].y, pz = cl[i].z;
+                if (px < mn[0]) mn[0] = px;
+                if (py < mn[1]) mn[1] = py;
+                if (pz < mn[2]) mn[2] = pz;
+                if (px > mx[0]) mx[0] = px;
+                if (py > mx[1]) mx[1] = py;
+                if (pz > mx[2]) mx[2] = pz;
+            }
+            printf("t=%.9f %-16s %-28s points=%zu "
+                   "xyz=[%.2f %.2f %.2f]~[%.2f %.2f %.2f]\n",
+                   (double)msg.sec + (double)msg.nsec * 1e-9,
+                   msg.topic.c_str(), msg.data_type.c_str(), pts,
+                   mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]);
+        }
+        fflush(stdout);
+    }
+    return true;
+}
+
+#endif // BAG_PLAYER_HAVE_PCL_VIZ
+
+// ---- 工具：统一断开 / 活跃判断 / 等待，供错误处理与收尾复用 ----
+static void disconnect_all()
+{
+    imu0_sub.disconnect();
+    cam1_sub.disconnect();
+    cam0_sub.disconnect();
+    leica_sub.disconnect();
+#ifdef BAG_PLAYER_HAVE_PCL_VIZ
+    cloud_sub.disconnect();
+#endif
+}
+
+static bool any_active()
+{
+    bool active = imu0_sub.is_active() ||
+                  cam1_sub.is_active() ||
+                  cam0_sub.is_active() ||
+                  leica_sub.is_active();
+#ifdef BAG_PLAYER_HAVE_PCL_VIZ
+    if (cloud_sub.is_active())
+        active = true;
+#endif
+    return active;
+}
+
+static void wait_all()
+{
+    imu0_sub.wait();
+    cam1_sub.wait();
+    cam0_sub.wait();
+    leica_sub.wait();
+#ifdef BAG_PLAYER_HAVE_PCL_VIZ
+    cloud_sub.wait();
+#endif
+}
+
+int main()
+{
     printf("subscribed    :\n");
-    printf("  - /imu0\n");
-    printf("  - /cam1/image_raw\n");
-    printf("  - /cam0/image_raw\n");
+    printf("  - /imu/data\n");
+    printf("  - /zed2/camera/left/image_raw\n");
+    printf("  - /zed2/camera/right/image_raw\n");
     printf("  - /leica/position\n");
+#ifdef BAG_PLAYER_HAVE_PCL_VIZ
+    printf("  - /velodyne_points (PCL viewer)\n");
+#else
+    printf("  - /velodyne_points (PCL viewer: not built)\n");
+#endif
     printf("\n== receiving ==\n");
 
+#ifndef BAG_PLAYER_HAVE_PCL_VIZ
+    // 编译时未启用 PCL + VTK 时，点云话题无法订阅（仅行为降级，不影响其它话题）。
+    fprintf(stderr, "warning: point cloud support not built into this binary"
+                    " (PCL/VTK not found at build time); /velodyne_points skipped\n");
+#endif
+
     // ---- 逐个订阅：sub.subscribe(topic, callback_func) 一步完成 ----
-    if (!imu0_sub.subscribe("/imu0", on_imu0))
+    if (!imu0_sub.subscribe("/imu/data", on_imu0))
         return EXIT_FAILURE;
 
-    if (!cam1_sub.subscribe("/cam1/image_raw", on_cam1)) {
-        imu0_sub.disconnect();
+    if (!cam1_sub.subscribe("/zed2/camera/left/image_raw", on_cam1)) {
+        disconnect_all();
+        wait_all();
         return EXIT_FAILURE;
     }
 
-    if (!cam0_sub.subscribe("/cam0/image_raw", on_cam0)) {
-        imu0_sub.disconnect();
-        cam1_sub.disconnect();
+    if (!cam0_sub.subscribe("/zed2/camera/right/image_raw", on_cam0)) {
+        disconnect_all();
+        wait_all();
         return EXIT_FAILURE;
     }
 
     if (!leica_sub.subscribe("/leica/position", on_leica)) {
-        imu0_sub.disconnect();
-        cam1_sub.disconnect();
-        cam0_sub.disconnect();
+        disconnect_all();
+        wait_all();
         return EXIT_FAILURE;
     }
 
-    // ---- 主线程：渲染最新帧并泵送 GUI 事件，直到所有后台订阅结束 ----
+#ifdef BAG_PLAYER_HAVE_PCL_VIZ
+    // 点云也走显式写法：subscribe(topic, on_cloud) 一步订阅，与上方四个话题对称。
+    // 先建查看器再订阅，保证回调触发时窗口已就绪；PCLVisualizer 只能由
+    // 创建它的线程（本主线程）操作。
+    cloud_viewer.reset(new pcl::visualization::PCLVisualizer("/velodyne_points"));
+    cloud_viewer->setBackgroundColor(0.05, 0.05, 0.05);
+    cloud_latest.reset(new pcl::PointCloud<pcl::PointXYZ>());
+    cloud_viewer->addPointCloud<pcl::PointXYZ>(cloud_latest, "cloud");
+    cloud_viewer->setPointCloudRenderingProperties(
+        pcl::visualization::PCL_VISUALIZER_POINT_SIZE, 2, "cloud");
+    cloud_viewer->initCameraParameters();
+
+    if (!cloud_sub.subscribe("/velodyne_points", on_cloud)) {
+        disconnect_all();
+        wait_all();
+        return EXIT_FAILURE;
+    }
+#endif
+
+    // ---- 主线程：渲染最新帧/点云并泵送 GUI 事件，直到所有后台订阅结束 ----
     // 后台线程由各 Subscriber 内部管理，这里只负责 GUI，无需 join 线程。
-    while (imu0_sub.is_active() ||
-           cam1_sub.is_active() ||
-           cam0_sub.is_active() ||
-           leica_sub.is_active()) {
+    bool quit = false;
+    while (!quit && any_active()) {
         std::map<std::string, cv::Mat> snap;
         {
             std::lock_guard<std::mutex> lk(ctx.frame_mtx);
@@ -164,29 +290,49 @@ int main(int argc, char** argv)
                 cv::imshow(kv.first, kv.second);
         }
         int key = cv::waitKey(1);
-        if (key == 27) {          // ESC：提前退出，断开以解除后台接收阻塞
-            imu0_sub.disconnect();
-            cam1_sub.disconnect();
-            cam0_sub.disconnect();
-            leica_sub.disconnect();
-            break;
+        if (key == 27)          // ESC：提前退出
+            quit = true;
+
+#ifdef BAG_PLAYER_HAVE_PCL_VIZ
+        pcl::PointCloud<pcl::PointXYZ>::Ptr latest;
+        {
+            std::lock_guard<std::mutex> lk(cloud_mtx);
+            latest = cloud_latest;
         }
+        // 仅当拿到新数据时才刷新查看器内容
+        if (latest && !latest->empty()) {
+            cloud_viewer->updatePointCloud<pcl::PointXYZ>(latest, "cloud");
+            if (!cloud_framed) {
+                // 首帧有效点云数据进入查看器后，再重置视角对准数据包围盒
+                cloud_viewer->resetCamera();
+                // 显式放宽 near/far 裁剪面，避免范围大的点云被裁掉
+                cloud_viewer->setCameraClipDistances(0.01, 10000.0);
+                cloud_framed = true;
+            }
+        }
+        cloud_viewer->spinOnce(5);
+        if (cloud_viewer->wasStopped())   // 点云窗口被用户关闭也视为退出
+            quit = true;
+#endif
     }
 
-    // ---- 等待后台订阅全部结束（无需手动 join 线程）----
-    imu0_sub.wait();
-    cam1_sub.wait();
-    cam0_sub.wait();
-    leica_sub.wait();
+    // ---- 断开并等待后台订阅全部结束（无需手动 join 线程）----
+    disconnect_all();
+    wait_all();
     cv::destroyAllWindows();
 
     // ---- 汇总统计 ----
     bool net_err = false;
     printf("\n== summary ==\n");
-    printf("  %-16s : %ld\n", "/imu0", n_imu0);
-    printf("  %-16s : %ld\n", "/cam1/image_raw", n_cam1);
-    printf("  %-16s : %ld\n", "/cam0/image_raw", n_cam0);
+    printf("  %-16s : %ld\n", "/imu/data", n_imu0);
+    printf("  %-16s : %ld\n", "/zed2/camera/left/image_raw", n_cam1);
+    printf("  %-16s : %ld\n", "/zed2/camera/right/image_raw", n_cam0);
     printf("  %-16s : %ld\n", "/leica/position", n_leica);
+#ifdef BAG_PLAYER_HAVE_PCL_VIZ
+    printf("  %-16s : %ld\n", "/velodyne_points", n_cloud);
+    if (!cloud_sub.clean_end())
+        net_err = true;
+#endif
 
     if (!imu0_sub.clean_end())
         net_err = true;
@@ -199,7 +345,11 @@ int main(int argc, char** argv)
     if (net_err)
         fprintf(stderr, "error: network/protocol error detected on one or more subscriptions\n");
 
-    printf("received      : %ld messages\n", n_imu0 + n_cam1 + n_cam0 + n_leica);
+    long total = n_imu0 + n_cam1 + n_cam0 + n_leica;
+#ifdef BAG_PLAYER_HAVE_PCL_VIZ
+    total += n_cloud;
+#endif
+    printf("received      : %ld messages\n", total);
     printf("images        : %ld rendered\n", img_cam1 + img_cam0);
 
     return net_err ? EXIT_FAILURE : EXIT_SUCCESS;

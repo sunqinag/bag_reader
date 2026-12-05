@@ -42,6 +42,14 @@
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
+// PointCloud2 -> PCL 点云转换（sensor_msgs/PointCloud2 -> pcl::PointCloud）。
+// PCL 为可选依赖：由 CMake find_package(PCL) 决定是否定义 BAG_PLAYER_HAVE_PCL；
+// 未启用时跳过 PCL 相关代码，不影响其余功能。
+#ifdef BAG_PLAYER_HAVE_PCL
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -912,6 +920,171 @@ struct PointStamped : net_message // geometry_msgs/PointStamped
     double point_x = 0, point_y = 0, point_z = 0;
 };
 
+// ==========================================================================
+// 点云：字段描述 sensor_msgs/PointField 与消息体 sensor_msgs/PointCloud2。
+// PointCloud2 的 data 为整片点数据的原始字节；单点字节数为 point_step，
+// 每个字段按 PointField.offset 在单点内定位。
+// ==========================================================================
+struct PointField
+{
+    std::string name;    // 字段名：x / y / z / intensity / ring ...
+    uint32_t offset = 0; // 字段相对单点起点的字节偏移
+    uint8_t datatype = 0;// 1 INT8 / 2 UINT8 / 3 INT16 / 4 UINT16 /
+                         // 5 INT32 / 6 UINT32 / 7 FLOAT32 / 8 FLOAT64
+    uint32_t count = 1;  // 元素个数（一般为 1）
+};
+
+struct PointCloud2 : net_message       // sensor_msgs/PointCloud2
+{
+    StdHeader header;
+    uint32_t height = 1; // 1 = 无序点云；>1 = 有序（行）
+    uint32_t width = 0;  // 每行点数；无序时即总点数
+    std::vector<PointField> fields;
+    bool is_bigendian = false;
+    uint32_t point_step = 0; // 单点字节数
+    uint32_t row_step = 0;   // 单行字节数
+    std::vector<char> data;  // 全部点数据
+    bool is_dense = false;   // true 表示数据中无无效点（NaN/Inf）
+};
+
+#ifdef BAG_PLAYER_HAVE_PCL
+// 从点云数据缓冲的指定字节偏移处解析一个数值（按 PointField.datatype 解释，
+// 字节序由 is_bigendian 决定）。解析失败返回 false。
+static inline bool parse_field_number(const std::vector<char>& data,
+                                      size_t byte_off, uint8_t datatype,
+                                      bool big_endian, double& out)
+{
+    size_t nbytes;
+    switch (datatype) {
+        case 1: case 2:             nbytes = 1; break; // INT8 / UINT8
+        case 3: case 4:             nbytes = 2; break; // INT16 / UINT16
+        case 5: case 6: case 7:     nbytes = 4; break; // INT32 / UINT32 / FLOAT32
+        case 8:                     nbytes = 8; break; // FLOAT64
+        default: return false;                          // 未知 datatype
+    }
+    if (byte_off + nbytes > data.size())
+        return false;
+    const uint8_t* b = (const uint8_t*)&data[byte_off];
+    switch (datatype) {
+        case 1:   // INT8
+            out = (double)(int8_t)b[0];
+            return true;
+        case 2:   // UINT8
+            out = (double)b[0];
+            return true;
+        case 3: { // INT16
+            uint16_t v = big_endian ? (uint16_t)(((uint16_t)b[0] << 8) | b[1])
+                                    : (uint16_t)(((uint16_t)b[1] << 8) | b[0]);
+            out = (double)(int16_t)v;
+            return true;
+        }
+        case 4: { // UINT16
+            uint16_t v = big_endian ? (uint16_t)(((uint16_t)b[0] << 8) | b[1])
+                                    : (uint16_t)(((uint16_t)b[1] << 8) | b[0]);
+            out = (double)v;
+            return true;
+        }
+        case 5: { // INT32
+            uint32_t v = big_endian ? ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+                                     ((uint32_t)b[2] << 8) | (uint32_t)b[3]
+                                    : ((uint32_t)b[3] << 24) | ((uint32_t)b[2] << 16) |
+                                     ((uint32_t)b[1] << 8) | (uint32_t)b[0];
+            out = (double)(int32_t)v;
+            return true;
+        }
+        case 6: { // UINT32
+            uint32_t v = big_endian ? ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+                                     ((uint32_t)b[2] << 8) | (uint32_t)b[3]
+                                    : ((uint32_t)b[3] << 24) | ((uint32_t)b[2] << 16) |
+                                     ((uint32_t)b[1] << 8) | (uint32_t)b[0];
+            out = (double)v;
+            return true;
+        }
+        case 7: { // FLOAT32
+            uint32_t v = big_endian ? ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+                                     ((uint32_t)b[2] << 8) | (uint32_t)b[3]
+                                    : ((uint32_t)b[3] << 24) | ((uint32_t)b[2] << 16) |
+                                     ((uint32_t)b[1] << 8) | (uint32_t)b[0];
+            float f;
+            std::memcpy(&f, &v, 4);
+            out = (double)f;
+            return true;
+        }
+        case 8: { // FLOAT64
+            uint64_t v = 0;
+            if (big_endian) {
+                for (int i = 0; i < 8; ++i)
+                    v = (v << 8) | b[i];
+            } else {
+                for (int i = 0; i < 8; ++i)
+                    v |= (uint64_t)b[i] << (8 * i);
+            }
+            double d;
+            std::memcpy(&d, &v, 8);
+            out = d;
+            return true;
+        }
+        default:
+            return false;   // 未知 datatype
+    }
+}
+
+// sensor_msgs/PointCloud2 -> PCL 点云（pcl::PointCloud<pcl::PointXYZ>）。
+// 按 PointField 记录的 x / y / z 字节偏移逐点解析；字节序遵循 is_bigendian。
+// 返回写入的点数；找不到 xyz 字段、数据不足或解析中断时返回 0。
+// 未启用 PCL（BAG_PLAYER_HAVE_PCL 未定义）时该函数不存在。
+static inline size_t to_pcl_cloud(const PointCloud2& msg,
+                                  pcl::PointCloud<pcl::PointXYZ>& cloud)
+{
+    cloud.clear();
+    if (msg.data.empty() || msg.point_step == 0)
+        return 0;
+
+    uint32_t off_x = 0, off_y = 0, off_z = 0;
+    uint8_t  t_x = 0, t_y = 0, t_z = 0;
+    bool has_x = false, has_y = false, has_z = false;
+    for (size_t i = 0; i < msg.fields.size(); ++i) {
+        const PointField& f = msg.fields[i];
+        if (f.count == 0)
+            continue;
+        if (f.name == "x")      { off_x = f.offset; t_x = f.datatype; has_x = true; }
+        else if (f.name == "y") { off_y = f.offset; t_y = f.datatype; has_y = true; }
+        else if (f.name == "z") { off_z = f.offset; t_z = f.datatype; has_z = true; }
+    }
+    if (!(has_x && has_y && has_z)) {
+        fprintf(stderr,
+                "warning: point cloud on '%s' has no x/y/z fields\n",
+                msg.topic.c_str());
+        return 0;
+    }
+
+    const uint64_t n = (uint64_t)msg.height * (uint64_t)msg.width;
+    if (msg.data.size() < (size_t)msg.point_step * (size_t)n)
+        return 0;
+    cloud.resize((size_t)n);
+    size_t out = 0;  // 有效（有限数值）点数；跳过 NaN/Inf 无效点
+    for (size_t i = 0; i < (size_t)n; ++i) {
+        const size_t base = i * (size_t)msg.point_step;
+        double vx, vy, vz;
+        if (!parse_field_number(msg.data, base + off_x, t_x, msg.is_bigendian, vx) ||
+            !parse_field_number(msg.data, base + off_y, t_y, msg.is_bigendian, vy) ||
+            !parse_field_number(msg.data, base + off_z, t_z, msg.is_bigendian, vz)) {
+            cloud.resize(out);
+            return out;
+        }
+        const float fx = (float)vx, fy = (float)vy, fz = (float)vz;
+        if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz))
+            continue;   // NaN/Inf 无效点：跳过，PCL 无法渲染
+        cloud.points[out].x = fx;
+        cloud.points[out].y = fy;
+        cloud.points[out].z = fz;
+        ++out;
+    }
+    cloud.resize(out);
+    return (size_t)out;
+}
+#endif // BAG_PLAYER_HAVE_PCL
+
 // ---- 具体消息类型的字段读取器（按 msg_def 逐字段匹配名字）---------------
 static bool read_header(bin_reader& r, const defs_map& defs,
                         const ros_field& f, StdHeader& h)
@@ -966,6 +1139,36 @@ static bool read_vector3(bin_reader& r, const defs_map& defs, const ros_field& f
         else if (sf.name == "y")  r.read_f64(y);
         else if (sf.name == "z")  r.read_f64(z);
         else                      skip_value(r, defs, sf);
+        if (!r.ok)
+            return false;
+    }
+    return true;
+}
+
+// 读取一个 sensor_msgs/PointField 字段描述（name / offset / datatype / count）。
+static bool read_point_field(bin_reader& r, const defs_map& defs,
+                             const ros_field& f, PointField& out)
+{
+    const msg_def* sub = find_def(defs, f.type);
+    if (!sub) { r.ok = false; return false; }
+    for (const auto& sf : sub->fields) {
+        if (sf.name == "name") {
+            read_string_value(r, out.name);
+        } else if (sf.name == "offset") {
+            uint32_t v;
+            if (!r.read_u32(v)) { r.ok = false; break; }
+            out.offset = v;
+        } else if (sf.name == "datatype") {
+            uint8_t v;
+            if (!r.read_u8(v)) { r.ok = false; break; }
+            out.datatype = v;
+        } else if (sf.name == "count") {
+            uint32_t v;
+            if (!r.read_u32(v)) { r.ok = false; break; }
+            out.count = v;
+        } else {
+            skip_value(r, defs, sf);
+        }
         if (!r.ok)
             return false;
     }
@@ -1769,6 +1972,76 @@ public:
                 read_header(r, defs, f, out.header);
             } else if (f.name == "point") {
                 read_vector3(r, defs, f, out.point_x, out.point_y, out.point_z);
+            } else {
+                skip_value(r, defs, f);
+            }
+        }
+        return r.ok;
+    }
+
+    bool decode(const net_message& msg, PointCloud2& out)
+    {
+        auto it = defs_cache_.find(msg.data_type);
+        if (it == defs_cache_.end())
+            return false;
+        const defs_map& defs = it->second;
+        const msg_def* md = find_def(defs, msg.data_type);
+        if (!md)
+            return false;
+
+        out = PointCloud2();
+        out.sec = msg.sec;
+        out.nsec = msg.nsec;
+        out.topic = msg.topic;
+        out.data_type = msg.data_type;
+
+        bin_reader r{msg.data.data(), msg.data.size()};
+        for (size_t i = 0; i < md->fields.size() && r.ok; ++i) {
+            const ros_field& f = md->fields[i];
+            if (f.name == "header") {
+                read_header(r, defs, f, out.header);
+            } else if (f.name == "height") {
+                uint32_t v;
+                if (!r.read_u32(v)) { r.ok = false; break; }
+                out.height = v;
+            } else if (f.name == "width") {
+                uint32_t v;
+                if (!r.read_u32(v)) { r.ok = false; break; }
+                out.width = v;
+            } else if (f.name == "fields") {
+                // PointField[]：先行读出数组长度，再逐元素读取
+                uint32_t count = f.is_fixed_array ? (uint32_t)f.fixed_len : 0;
+                if (!f.is_fixed_array) {
+                    uint32_t c;
+                    if (!r.read_u32(c)) { r.ok = false; break; }
+                    count = c;
+                }
+                if (count > r.remaining()) { r.ok = false; break; }
+                out.fields.reserve(count);
+                for (uint32_t k = 0; k < count && r.ok; ++k) {
+                    PointField pf;
+                    if (!read_point_field(r, defs, f, pf))
+                        break;
+                    out.fields.push_back(pf);
+                }
+            } else if (f.name == "is_bigendian") {
+                uint8_t v;
+                if (!r.read_u8(v)) { r.ok = false; break; }
+                out.is_bigendian = (v != 0);
+            } else if (f.name == "point_step") {
+                uint32_t v;
+                if (!r.read_u32(v)) { r.ok = false; break; }
+                out.point_step = v;
+            } else if (f.name == "row_step") {
+                uint32_t v;
+                if (!r.read_u32(v)) { r.ok = false; break; }
+                out.row_step = v;
+            } else if (f.name == "data") {
+                read_bytes_value(r, f, out.data);
+            } else if (f.name == "is_dense") {
+                uint8_t v;
+                if (!r.read_u8(v)) { r.ok = false; break; }
+                out.is_dense = (v != 0);
             } else {
                 skip_value(r, defs, f);
             }

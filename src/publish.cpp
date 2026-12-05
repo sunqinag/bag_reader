@@ -17,6 +17,7 @@
 //   rate <x>      播放倍速（默认 1.0）
 //   start <sec>   跳过开头多少秒再播放
 //   no-wait       尽可能快地迭代，不等待真实时间
+//   topic <name>  只发布指定话题（可多次指定；如 sensor_msgs/PointCloud2 话题）
 //
 // 端口号由发布端自动选择（从 11411 开始寻找空闲端口），无需人为指定。
 
@@ -45,7 +46,8 @@ static void print_usage(const char* prog)
             "Options (for play):\n"
             "  rate <x>       playback speed multiplier (default 1.0, e.g. 2 = 2x speed)\n"
             "  start <sec>    skip this many seconds into the bag before playing\n"
-            "  no-wait        iterate as fast as possible (no real-time pacing)\n",
+            "  no-wait        iterate as fast as possible (no real-time pacing)\n"
+            "  topic <name>   play only this topic (repeatable; e.g. a PointCloud2 topic)\n",
             prog, prog, prog);
 }
 
@@ -68,6 +70,8 @@ int main(int argc, char** argv)
                 opts.rate = 1.0;
         } else if (a == "start" && i + 1 < argc) {
             opts.start_offset = std::atof(argv[++i]);
+        } else if (a == "topic" && i + 1 < argc) {
+            opts.topics.push_back(argv[++i]); // 只发布该话题，可重复出现
         } else if (a == "no-wait") {
             opts.no_wait = true;
         } else if (a == "help") {
@@ -118,6 +122,14 @@ int main(int argc, char** argv)
 
     // 打印文件级元信息（大小 / 时间范围 / 桩总消息数 / connection / topic）
     pub.print_metadata();
+
+    // 话题过滤提示（点云话题亦可直接过滤，不做类型区分地转发原始字节）
+    if (!opts.topics.empty()) {
+        printf("topic filter  :");
+        for (size_t i = 0; i < opts.topics.size(); ++i)
+            printf(" %s", opts.topics[i].c_str());
+        printf("\n");
+    }
 
     // info 子命令到此结束：只展示信息，不进入回放
     if (cmd == "info")

@@ -16,6 +16,21 @@ find_package(OpenCV REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LZ4 REQUIRED IMPORTED_TARGET liblz4)
 
+# 可选依赖：PCL。
+#  - common        必需：player.hpp 的 to_pcl_cloud()（PointCloud2 -> pcl::PointCloud）
+#  - visualization 可选：bag_subscriber 的 PCL 点云查看器（依赖 VTK）
+find_package(PCL QUIET COMPONENTS common)
+if(PCL_FOUND)
+    find_package(PCL QUIET COMPONENTS visualization)
+endif()
+if(PCL_FOUND AND PCL_VISUALIZATION_FOUND)
+    message(STATUS "PCL found (common + visualization): to_pcl_cloud() and point cloud viewer enabled")
+elseif(PCL_FOUND)
+    message(STATUS "PCL common found: to_pcl_cloud() enabled (point cloud viewer disabled)")
+else()
+    message(STATUS "PCL not found: PointCloud2 -> PCL conversion (to_pcl_cloud) disabled")
+endif()
+
 # 公共同有定义：bag_rdr 独立模式 + 系统 lz4（HEADER 解析时必须同时成立）。
 set(BAG_COMMON_DEFS
     BAG_RDR_NO_ROS
@@ -39,22 +54,31 @@ target_link_libraries(bag_rdr PUBLIC PkgConfig::LZ4 bz2)
 target_compile_features(bag_rdr PUBLIC cxx_std_11)
 
 # ==========================================================================
-# bag_player 接口库：player.hpp（Publisher / Subscriber / to_cv_mat）全为
-# header-only。导出为 bag_reader::bag_player，依赖 bag_rdr + OpenCV core/imgproc，
-# 是其他工程使用时的推荐目标。
+# bag_player 接口库：player.hpp（Publisher / Subscriber / to_cv_mat / to_pcl_cloud）
+# 全为 header-only。导出为 bag_reader::bag_player，依赖 bag_rdr + OpenCV core/imgproc
+# （找到 PCL 时追加 pcl_common），是其他工程使用时的推荐目标。
 # ==========================================================================
 add_library(bag_player INTERFACE)
 add_library(bag_reader::bag_player ALIAS bag_player)
 
-target_compile_definitions(bag_player INTERFACE ${BAG_COMMON_DEFS})
+if(PCL_FOUND)
+    target_compile_definitions(bag_player INTERFACE ${BAG_COMMON_DEFS} BAG_PLAYER_HAVE_PCL)
+else()
+    target_compile_definitions(bag_player INTERFACE ${BAG_COMMON_DEFS})
+endif()
 target_include_directories(bag_player INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/bag_rdr>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/bag_rdr/deps/common_cxx>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
-target_link_libraries(bag_player INTERFACE bag_rdr opencv_core opencv_imgproc)
-target_compile_features(bag_player INTERFACE cxx_std_11)
+if(PCL_FOUND)
+    target_link_libraries(bag_player INTERFACE bag_rdr opencv_core opencv_imgproc pcl_common)
+    target_compile_features(bag_player INTERFACE cxx_std_14)
+else()
+    target_link_libraries(bag_player INTERFACE bag_rdr opencv_core opencv_imgproc)
+    target_compile_features(bag_player INTERFACE cxx_std_11)
+endif()
 
 # ==========================================================================
 # 发布端 bag_reader：解析并发布 bag 数据（无 GUI / 无反序列化）。
@@ -65,12 +89,18 @@ target_link_libraries(bag_reader PRIVATE bag_player)
 target_compile_features(bag_reader PRIVATE cxx_std_11)
 
 # ==========================================================================
-# 订阅端 bag_subscriber：通过 TCP 订阅发布端数据并反序列化，图像用 OpenCV 可视化。
+# 订阅端 bag_subscriber：通过 TCP 订阅发布端数据并反序列化，图像用 OpenCV
+# 可视化；点云（sensor_msgs/PointCloud2）转为 PCL 点云后用 PCLVisualizer 显示
+# （需 PCL + VTK，见上方 PCL 探测）。
 # 对应 src/subscribe.cpp。
 # ==========================================================================
 add_executable(bag_subscriber src/subscribe.cpp)
 target_link_libraries(bag_subscriber PRIVATE bag_player opencv_highgui)
-target_compile_features(bag_subscriber PRIVATE cxx_std_11)
+target_compile_features(bag_subscriber PRIVATE cxx_std_14)
+if(PCL_FOUND AND PCL_VISUALIZATION_FOUND)
+    target_compile_definitions(bag_subscriber PRIVATE BAG_PLAYER_HAVE_PCL_VIZ)
+    target_link_libraries(bag_subscriber PRIVATE pcl_visualization)
+endif()
 
 # ==========================================================================
 # 安装与导出：让本工程可安装到本地并由其他 CMake 工程通过 find_package 导入。
