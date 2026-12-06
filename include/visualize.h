@@ -173,6 +173,11 @@ private:
     class ThreeDView;
     std::unique_ptr<ThreeDView> view3d_;
 
+    // 界面外观主题：true = 深色美化版（默认），false = 系统原版。
+    // 经 Theme 菜单切换并写入配置文件（键 ui/theme_dark），启动时恢复。
+    bool dark_theme_ = true;
+    void set_theme(bool dark);
+
     // 每个已添加话题的数据行（Key = topic 字符串）。后台线程只比较
     // 字符串与写 count/last_info/data_type，不触碰 Qt 对象。
     struct RowInfo {

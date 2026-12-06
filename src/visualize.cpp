@@ -42,14 +42,20 @@
 #include <QImage>
 #include <QLabel>
 #include <QMainWindow>
+#include <QAction>
+#include <QActionGroup>
+#include <QMenu>
+#include <QMenuBar>
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QNativeGestureEvent>
 #include <QPixmap>
 #include <QWheelEvent>
 #include <QPushButton>
+#include <QSettings>
 #include <QSizePolicy>
 #include <QSpinBox>
+#include <QStandardPaths>
 #include <QSplitter>
 #include <QTimer>
 #include <QTreeWidget>
@@ -574,6 +580,203 @@ static void dispatch_raw(Visualize* v,
 // ==========================================================================
 // Visualize —— 仿 rviz 主窗口（本类自身即顶层 QMainWindow，见头文件说明）
 // ==========================================================================
+// ==========================================================================
+// 深色主题 QSS（美化版）：由 Visualize::set_theme(true) 经 qApp 全局应用，
+// 覆盖主窗口、Add 弹窗与浮动/停靠面板，与右侧 3D 视图的深灰背景
+// （渲染器背景 0.10/0.10/0.11）配套。元素级 setStyleSheet
+// （Color 取色按钮、图像画布等）优先级更高，不受本主题影响。
+// set_theme(false) 时清空全局 QSS，恢复系统原版外观。
+// ==========================================================================
+static const char kAppQss[] = R"QSS(
+QMainWindow, QDialog, QDockWidget {
+    background-color: #232629;
+    color: #d7dae0;
+}
+QWidget {
+    color: #d7dae0;
+}
+
+QMenuBar {
+    background-color: #26292d;
+}
+QMenuBar::item {
+    padding: 5px 12px;
+    background: transparent;
+}
+QMenuBar::item:selected {
+    background: #2f6fbf;
+    color: #ffffff;
+}
+QMenu {
+    background-color: #2b2f33;
+    border: 1px solid #3f454b;
+}
+QMenu::item {
+    padding: 5px 24px 5px 12px;
+}
+QMenu::item:selected {
+    background: #2f6fbf;
+    color: #ffffff;
+}
+
+QTreeWidget, QTreeView {
+    background: #1b1e21;
+    alternate-background-color: #202327;
+    border: none;
+    outline: none;
+}
+QTreeView::item {
+    padding: 2px 3px;
+}
+QTreeView::item:hover {
+    background: #262a2e;
+}
+QTreeView::item:selected {
+    background: #2f6fbf;
+    color: #ffffff;
+}
+QHeaderView::section {
+    background-color: #2b2f33;
+    color: #9aa0a8;
+    padding: 5px 8px;
+    border: none;
+    border-right: 1px solid #1b1e21;
+    border-bottom: 1px solid #1b1e21;
+}
+
+QPushButton {
+    background-color: #2f3439;
+    color: #d7dae0;
+    border: 1px solid #3f454b;
+    border-radius: 5px;
+    padding: 4px 12px;
+    min-height: 20px;
+}
+QPushButton:hover {
+    background-color: #3a4046;
+    border-color: #2f6fbf;
+}
+QPushButton:pressed {
+    background-color: #33414f;
+}
+QPushButton:disabled {
+    color: #6a7076;
+    border-color: #33383d;
+}
+
+QComboBox {
+    background-color: #262a2e;
+    border: 1px solid #3a3f45;
+    border-radius: 4px;
+    padding: 2px 6px;
+    min-height: 20px;
+}
+QComboBox:hover {
+    border-color: #2f6fbf;
+}
+QComboBox QAbstractItemView {
+    background-color: #2b2f33;
+    border: 1px solid #3f454b;
+    selection-background-color: #2f6fbf;
+    selection-color: #ffffff;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 20px;
+}
+
+QSpinBox, QDoubleSpinBox {
+    background-color: #262a2e;
+    border: 1px solid #3a3f45;
+    border-radius: 4px;
+    padding: 1px 6px;
+    min-height: 20px;
+}
+QSpinBox:hover, QDoubleSpinBox:hover {
+    border-color: #2f6fbf;
+}
+QSpinBox::up-button, QDoubleSpinBox::up-button,
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    background-color: #2f3439;
+    border: none;
+    width: 16px;
+}
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
+    background-color: #3a4046;
+}
+
+QLabel {
+    background: transparent;
+}
+QLabel#status_label {
+    background: #1b1e21;
+    color: #9aa0a8;
+    padding: 3px 8px;
+    border-top: 1px solid #2b2f33;
+}
+
+QDockWidget {
+    font-weight: bold;
+}
+QDockWidget::title {
+    background-color: #2b2f33;
+    color: #d7dae0;
+    font-weight: normal;
+    padding: 5px 10px;
+    border-bottom: 1px solid #1b1e21;
+}
+
+QToolTip {
+    background: #2b2f33;
+    color: #d7dae0;
+    border: 1px solid #3f454b;
+}
+
+QScrollBar:vertical {
+    background: transparent;
+    width: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:vertical {
+    background: #3a4046;
+    border-radius: 5px;
+    min-height: 24px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #4a525a;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: transparent;
+}
+QScrollBar:horizontal {
+    background: transparent;
+    height: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:horizontal {
+    background: #3a4046;
+    border-radius: 5px;
+    min-width: 24px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: #4a525a;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0;
+}
+)QSS";
+
+// 主题配置持久化文件：用户配置目录 / bag_reader.ini，键 ui/theme_dark
+static QString theme_config_path()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)
+           + QStringLiteral("/bag_reader.ini");
+}
+
 Visualize::Visualize(QWidget* parent) : QMainWindow(parent)
 {
     build_ui();
@@ -581,8 +784,38 @@ Visualize::Visualize(QWidget* parent) : QMainWindow(parent)
 
 Visualize::~Visualize() = default;
 
+void Visualize::set_theme(bool dark)
+{
+    dark_theme_ = dark;
+    if (dark)
+        qApp->setStyleSheet(QString::fromUtf8(kAppQss));   // 深色美化版
+    else
+        qApp->setStyleSheet(QString());                    // 清空 QSS -> 系统原版
+    QSettings settings(theme_config_path(), QSettings::IniFormat);
+    settings.setValue(QStringLiteral("ui/theme_dark"), dark);
+}
+
 void Visualize::build_ui()
 {
+    // ---- 主题切换菜单（Theme）：深色美化版 / 系统原版，选择持久化 ----
+    QSettings settings(theme_config_path(), QSettings::IniFormat);
+    dark_theme_ = settings.value(QStringLiteral("ui/theme_dark"), true).toBool();
+    QMenu* theme_menu = menuBar()->addMenu(QStringLiteral("Theme"));
+    QAction* dark_act = theme_menu->addAction(QStringLiteral("Dark (beautified)"));
+    QAction* light_act = theme_menu->addAction(QStringLiteral("Default (system)"));
+    dark_act->setCheckable(true);
+    light_act->setCheckable(true);
+    QActionGroup* theme_grp = new QActionGroup(theme_menu);
+    theme_grp->setExclusive(true);
+    theme_grp->addAction(dark_act);
+    theme_grp->addAction(light_act);
+    connect(dark_act, &QAction::toggled, this, &Visualize::set_theme);
+    if (dark_theme_)
+        dark_act->setChecked(true);
+    else
+        light_act->setChecked(true);
+    set_theme(dark_theme_);   // 应用当前主题（初值来自配置文件；运行中切换即时生效）
+
     // ---- 左半容器：Remove 按钮条（上） + 信息列表（下）。
     // 该列表最终以 QDockWidget（Displays 面板）停靠在窗体左侧。 ----
     QWidget* left = new QWidget(this);
@@ -659,6 +892,7 @@ void Visualize::build_ui()
     // 底部单行状态条：连接/扫描/错误等状态反馈每次都覆盖显示，
     // 不往主题列表里塞行，保证列表只含真实订阅话题。
     status_label_ = new QLabel(list_panel);
+    status_label_->setObjectName(QStringLiteral("status_label"));
     status_label_->setFrameStyle(QFrame::StyledPanel | QFrame::Sunken);
     status_label_->setWordWrap(true);
     status_label_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
