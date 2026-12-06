@@ -82,10 +82,14 @@ public:
     // 收到点坐标消息：记录坐标到信息列表。可在后台线程调用。
     void on_point(const QString& topic, double x, double y, double z);
 
-    // 收到点云消息：把 x/y/z 数组送入右侧 3D 视图（最多 max_points 个点）。
-    // 可在后台线程调用；实际渲染由主线程 flush() 完成。
+    // 收到点云消息：把 x/y/z 与每点强度/颜色送入右侧 3D 视图
+    // （最多 max_points 个点）。intensity/rgba 与有效点一一对应；
+    // 无对应字段时 intensity 置 NaN、rgba 置 0。可在后台线程调用；
+    // 实际渲染由主线程 flush() 完成。
     void on_pointcloud(const QString& topic,
                        const std::vector<float>& xyz,
+                       const std::vector<float>& intensity,
+                       const std::vector<uint32_t>& rgba,
                        size_t max_points = 1 << 18);
 
     // 在底部状态条显示一条状态（连接状态、错误提示等）；仅限主线程调用。
@@ -162,6 +166,7 @@ private:
     QComboBox* combo_of(QTreeWidgetItem* item) const;              // 取某 Display 行绑定的下拉框
     void populate_combo(QTreeWidgetItem* item, const std::string& type);  // 填同类型 topic 列表
     void refresh_combos();                                         // 扫描结果更新后刷新全部下拉
+    void ensure_color_row(QTreeWidgetItem* item);                  // PointCloud2 行的 Color Transformer 下拉
     void launch_subscribe(const QString& topic);                   // 后台订阅公共部分（add/switch 复用）
 
     // 右侧 3D 视图（pimpl 隐藏 VTK 类型，便于无 VTK 构建）
@@ -175,6 +180,12 @@ private:
         long count = 0;
         std::string data_type;             // 消息到达后自动识别的类型（如 sensor_msgs/Imu）
         std::string last_info;             // 最新一条消息的附加信息（尺寸/点数/坐标等）
+        std::string color_transformer = "FlatColor";  // PointCloud2 着色方式（Color Transformer 下拉）
+        int size_pixels = 2;       // Size (Pixels)：点渲染大小（vtk 像素）
+        double size_m = 0.0;       // Size (m)：>0 时按距离换算像素，0 表示禁用
+        float color_r = 0.85f;     // FlatColor 纯色的 RGB（Color 选项）
+        float color_g = 0.62f;
+        float color_b = 0.20f;
     };
     std::map<std::string, RowInfo> rows_;
 
@@ -190,9 +201,18 @@ private:
 
     // 跨线程缓冲：接收线程（Subscriber 回调）写，主线程（Qt 事件循环）读。
     std::mutex mtx_;
-    std::vector<float> cloud_pending_;   // 最新点云 xyz 交错存放
-    std::vector<float> cloud_snap_;      // flush 快照：仅主线程访问
-    bool cloud_dirty_ = false;
+
+    // 跨线程 PointCloud2 缓冲：每个话题各自一份。此前用单份缓冲共享，
+    // 两个订阅话题消息交替到达时互相覆盖，flush 整屏交替渲染 -> 闪烁；
+    // 现在各话题独立缓存、渲染时叠加显示，互不干扰。
+    struct PendingCloud {
+        bool dirty = false;
+        std::vector<float> xyz;        // 交错 x,y,z
+        std::vector<float> intensity;  // 与有效点同序的强度（无字段时为 NaN）
+        std::vector<uint32_t> rgba;    // 与有效点同序的打包颜色（无字段时为 0）
+        std::string transformer;       // 该话题当前着色方式（随下拉同步）
+    };
+    std::map<std::string, PendingCloud> cloud_pending_;
 };
 
 #endif // VISUALIZE_H

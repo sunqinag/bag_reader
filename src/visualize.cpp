@@ -32,6 +32,7 @@
 
 #include <QApplication>
 #include <QColor>
+#include <QColorDialog>
 #include <QComboBox>
 #include <QDialog>
 #include <QDockWidget>
@@ -42,9 +43,13 @@
 #include <QLabel>
 #include <QMainWindow>
 #include <QMetaObject>
+#include <QMouseEvent>
+#include <QNativeGestureEvent>
 #include <QPixmap>
+#include <QWheelEvent>
 #include <QPushButton>
 #include <QSizePolicy>
+#include <QSpinBox>
 #include <QSplitter>
 #include <QTimer>
 #include <QTreeWidget>
@@ -52,8 +57,11 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <string>
@@ -65,12 +73,16 @@
 #include <QVTKOpenGLNativeWidget.h>
 #include <vtkActor.h>
 #include <vtkAxesActor.h>
+#include <vtkUnsignedCharArray.h>
+#include <vtkCamera.h>
 #include <vtkCellArray.h>
 #include <vtkGenericOpenGLRenderWindow.h>
 #include <vtkNew.h>
 #include <vtkPoints.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
+#include <vtkPlaneSource.h>
+#include <vtkPointData.h>
 #include <vtkProperty.h>
 #include <vtkRenderer.h>
 #include <vtkRenderWindow.h>
@@ -86,24 +98,38 @@ public:
     explicit ThreeDView(QWidget* parent = nullptr) : QWidget(parent)
     {
 #ifdef BAG_PLAYER_HAVE_VTK_VIZ
-        // 与 rviz 同技术栈：QVTKOpenGLNativeWidget + vtkRenderer
+        // 与 rviz 同技术栈：QVTKOpenGLNativeWidget + vtkRenderer。
+        // 子控件必须随父面板拉伸铺满；没有布局的话 VTK 窗口只会按默认
+        // sizeHint 缩在左上角一小块（这是此前 3D 显示偏小的根因）。
         view_ = new QVTKOpenGLNativeWidget(this);
+        view_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        view_->installEventFilter(this);   // 交互门禁，见 eventFilter()
         renderer_->SetBackground(0.10, 0.10, 0.11);
         win_->AddRenderer(renderer_);
         view_->setRenderWindow(win_);
 
-        // 点云数据对象
-        poly_->SetPoints(points_);
-        poly_->SetVerts(cells_);
-        mapper_->SetInputData(poly_);
-        actor_->SetMapper(mapper_);
-        actor_->GetProperty()->SetPointSize(2);
-        actor_->GetProperty()->SetColor(0.85, 0.62, 0.20);  // LiDAR 暖色调
-        renderer_->AddActor(actor_);
+        // 点云几何组按话题动态创建：每个 PointCloud2 话题一张独立
+        // poly/mapper/actor（见 set_clouds），支持多话题叠加渲染。
 
-        // 坐标轴（仿 rviz 的 Axes 显示）
+        // 地面网格（仿 rviz Grid 显示）：单位 1m，位于 xy 平面（z=0 水平面）
+        const double half_span = 20.0;             // 半边 20m -> 40 x 40 m 网格
+        grid_plane_->SetOrigin(-half_span, -half_span, 0.0);
+        grid_plane_->SetPoint1(half_span, -half_span, 0.0);
+        grid_plane_->SetPoint2(-half_span, half_span, 0.0);
+        grid_plane_->SetXResolution((int)(2.0 * half_span));   // 每条 1m
+        grid_plane_->SetYResolution((int)(2.0 * half_span));
+        grid_mapper_->SetInputConnection(grid_plane_->GetOutputPort());
+        grid_actor_->SetMapper(grid_mapper_);
+        grid_actor_->GetProperty()->SetColor(0.55, 0.55, 0.55);
+        grid_actor_->GetProperty()->SetRepresentationToWireframe();
+        grid_actor_->GetProperty()->SetLineWidth(1.0);
+        renderer_->AddActor(grid_actor_);
+
+        // 坐标轴（仿 rviz 的 Axes 显示）：仅保留中心三色坐标线，
+        // 隐藏 X / Y / Z 大号文字标签
         axes_->SetTotalLength(5.0, 5.0, 5.0);
         axes_->SetCylinderRadius(0.02);
+        axes_->SetAxisLabels(false);
         renderer_->AddActor(axes_);
 
         // 初始空场景相机动效：等首个点云到来后再 ResetCamera
@@ -112,34 +138,177 @@ public:
 
         // 无 VTK 时退化为占位面板
         placeholder_ = new QLabel(this);
+        placeholder_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
         placeholder_->setAlignment(Qt::AlignCenter);
         placeholder_->setText(QStringLiteral("3D view\n(VTK not built)"));
 #ifdef BAG_PLAYER_HAVE_VTK_VIZ
         placeholder_->hide();
 #endif
+
+        // 统一布局：VTK 视口（或占位标签）填满整个面板
+        auto* lay = new QVBoxLayout(this);
+        lay->setContentsMargins(0, 0, 0, 0);
+        lay->setSpacing(0);
+#ifdef BAG_PLAYER_HAVE_VTK_VIZ
+        lay->addWidget(view_);
+#endif
+        lay->addWidget(placeholder_);
     }
 
-    // 更新点云（主线程调用）。xyz 为交错 x,y,z 数组，可为空。
-    void set_cloud(const std::vector<float>& xyz)
+    // 每个 PointCloud2 话题的渲染帧（flush 组装：数据 + 该话题行的最新设置）
+    struct CloudFrame {
+        std::string topic;
+        std::vector<float> xyz;         // 交错 x,y,z
+        std::vector<float> intensity;   // 同序强度（无字段为 NaN 占位）
+        std::vector<uint32_t> rgba;     // 同序打包颜色（无字段为 0）
+        std::string transformer;        // FlatColor / AxisColor / Intensity / RGB8
+        int size_pixels = 2;            // Size (Pixels)
+        double size_m = 0.0;            // Size (m)，>0 优先
+        float color_r = 0.85f, color_g = 0.62f, color_b = 0.20f;  // FlatColor 纯色
+    };
+
+    // 多话题叠加渲染（主线程调用）：每个 PointCloud2 话题一张独立
+    // poly/mapper/actor，同时可见互不覆盖；这正是双话题不"来回闪烁"
+    // 的关键——此前所有话题共用一份全局缓冲，消息交替到达时互相覆盖。
+    // alive_topics：当前仍订阅的点云话题集合；不在其中的几何组已移除
+    // 或切换走，其 actor 从场景删除，避免残留幽灵点云。
+    void set_clouds(std::vector<CloudFrame> frames,
+                    const std::vector<std::string>& alive_topics)
     {
 #ifdef BAG_PLAYER_HAVE_VTK_VIZ
-        const vtkIdType n = (vtkIdType)(xyz.size() / 3);
-        points_->SetNumberOfPoints(n);
-        for (vtkIdType i = 0; i < n; ++i)
-            points_->InsertPoint(i, xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]);
-        cells_->Reset();
-        cells_->InsertNextCell(n);
-        for (vtkIdType i = 0; i < n; ++i)
-            cells_->InsertCellPoint(i);
-        poly_->Modified();
-        win_->Render();
+        std::set<std::string> alive(alive_topics.begin(), alive_topics.end());
+        for (auto it = geoms_.begin(); it != geoms_.end();) {
+            if (!alive.count(it->first)) {
+                CloudGeom* g = it->second.get();
+                if (g && g->in_scene)
+                    renderer_->RemoveActor(g->actor);
+                it = geoms_.erase(it);
+            } else {
+                ++it;
+            }
+        }
 
-        if (n > 0 && !framed_) {
-            // 首帧点云进入后调整相机对准包围盒
+        // 逐帧更新对应话题的几何组
+        for (const auto& f : frames) {
+            auto p = geoms_.try_emplace(f.topic).first;
+            if (!p->second)
+                p->second = std::make_unique<CloudGeom>();
+            CloudGeom& g = *p->second;
+            const vtkIdType n = (vtkIdType)(f.xyz.size() / 3);
+
+            g.points->SetNumberOfPoints(n);
+            for (vtkIdType i = 0; i < n; ++i)
+                g.points->InsertPoint(i, f.xyz[3 * i], f.xyz[3 * i + 1],
+                                      f.xyz[3 * i + 2]);
+            g.cells->Reset();
+            g.cells->InsertNextCell(n);
+            for (vtkIdType i = 0; i < n; ++i)
+                g.cells->InsertCellPoint(i);
+
+            // ---- 按 Color Transformer 生成逐点 RGB（数据缺失时走纯色回退）----
+            bool colored = false;
+            std::vector<unsigned char> rgb;
+            if (f.transformer == "Intensity" && f.intensity.size() >= (size_t)n) {
+                // 强度灰度：归一化到 [0,255]，NaN 点落在最小值端
+                float lo = std::numeric_limits<float>::max();
+                float hi = -lo;
+                for (size_t i = 0; i < (size_t)n; ++i) {
+                    const float v = f.intensity[i];
+                    if (std::isfinite(v)) {
+                        lo = std::min(lo, v);
+                        hi = std::max(hi, v);
+                    }
+                }
+                if (std::isfinite(lo) && lo < hi) {
+                    rgb.resize((size_t)n * 3);
+                    for (size_t i = 0; i < (size_t)n; ++i) {
+                        const float t = (f.intensity[i] - lo) / (hi - lo);
+                        const unsigned char gc = (unsigned char)(255.0f * t);
+                        rgb[3 * i] = gc; rgb[3 * i + 1] = gc; rgb[3 * i + 2] = gc;
+                    }
+                    colored = true;
+                }
+            } else if (f.transformer == "RGB8" && f.rgba.size() >= (size_t)n) {
+                // 点云自带颜色：UINT32 打包 0x00RRGGBB（r/g/b 与 alpha 对齐）
+                rgb.resize((size_t)n * 3);
+                for (size_t i = 0; i < (size_t)n; ++i) {
+                    rgb[3 * i]     = (unsigned char)((f.rgba[i] >> 16) & 0xFF); // R
+                    rgb[3 * i + 1] = (unsigned char)((f.rgba[i] >>  8) & 0xFF); // G
+                    rgb[3 * i + 2] = (unsigned char)((f.rgba[i]      ) & 0xFF); // B
+                }
+                colored = true;
+            } else if (f.transformer == "AxisColor") {
+                // 坐标轴方向着色：分量 = 该坐标绝对值占点云最大绝对坐标的比例
+                float m = 0.0f;
+                for (size_t i = 0; i < (size_t)n; ++i) {
+                    m = std::max(m, std::fabs(f.xyz[3 * i]));
+                    m = std::max(m, std::fabs(f.xyz[3 * i + 1]));
+                    m = std::max(m, std::fabs(f.xyz[3 * i + 2]));
+                }
+                if (m > 0.0f) {
+                    rgb.resize((size_t)n * 3);
+                    for (size_t i = 0; i < (size_t)n; ++i) {
+                        rgb[3 * i]     = (unsigned char)(255.0f * std::fabs(f.xyz[3 * i]) / m);
+                        rgb[3 * i + 1] = (unsigned char)(255.0f * std::fabs(f.xyz[3 * i + 1]) / m);
+                        rgb[3 * i + 2] = (unsigned char)(255.0f * std::fabs(f.xyz[3 * i + 2]) / m);
+                    }
+                    colored = true;
+                }
+            }
+            // FlatColor / 数据缺失回退：单一纯色，不启用逐点标量
+            if (colored && n > 0) {
+                g.colors->SetNumberOfComponents(3);
+                g.colors->SetNumberOfTuples(n);
+                std::memcpy(g.colors->GetVoidPointer(0), rgb.data(), rgb.size());
+                g.poly->GetPointData()->SetScalars(g.colors);
+                g.mapper->SetScalarModeToUsePointData();
+                g.mapper->ScalarVisibilityOn();
+            } else {
+                g.poly->GetPointData()->SetScalars(nullptr);
+                g.mapper->ScalarVisibilityOff();
+                g.actor->GetProperty()->SetColor(f.color_r, f.color_g, f.color_b);
+            }
+
+            // 点渲染大小：优先 Size (m)（按当前相机距离换算像素），否则像素。
+            // 换算依据：位于距离 d 的 1m 物长 = 屏幕高 / (2*d*tan(fov/2)) 像素。
+            int ps = f.size_pixels >= 1 ? f.size_pixels : 2;
+            if (f.size_m > 0.0) {
+                auto* cam = renderer_->GetActiveCamera();
+                const double dist = cam->GetDistance();
+                const int* sz = renderer_->GetSize();
+                if (dist > 1e-6 && sz[1] > 0) {
+                    const double fov_rad = cam->GetViewAngle() * 3.141592653589793 / 180.0;
+                    const double px_per_m = (double)sz[1] /
+                                            (2.0 * dist * std::tan(fov_rad / 2.0));
+                    ps = (int)std::lround(f.size_m * px_per_m);
+                    if (ps < 1)
+                        ps = 1;
+                }
+            }
+            g.actor->GetProperty()->SetPointSize(ps);
+            g.poly->Modified();
+
+            // 首次建组时接线并挂到渲染器（此前单 actor 的接线在构造里做，
+            // 改为按话题动态建组后必须在这里完成 poly/mapper/actor 组装）
+            if (!g.in_scene) {
+                g.poly->SetPoints(g.points);
+                g.poly->SetVerts(g.cells);
+                g.mapper->SetInputData(g.poly);
+                g.actor->SetMapper(g.mapper);
+                g.actor->GetProperty()->SetPointSize(2);
+                g.actor->GetProperty()->SetColor(0.85, 0.62, 0.20);  // 暖橙初始值
+                renderer_->AddActor(g.actor);
+                g.in_scene = true;
+            }
+        }
+
+        if (!frames.empty() && !framed_) {
+            // 首批点云进入后调整相机对准整个场景
             renderer_->ResetCamera();
             renderer_->ResetCameraClippingRange();
             framed_ = true;
         }
+        win_->Render();
 #endif
     }
 
@@ -151,20 +320,111 @@ public:
 #endif
     }
 
+protected:
+    // 交互门禁：只有本视口内真实按下过鼠标按钮，才允许把带按钮的移动事件
+    // 交给 VTK 交互器；外部按着拖入、或上次松开落在视口外导致的残留按钮
+    // 状态一律在 MouseMove 阶段吞掉，防止鼠标一进入 3D 区域就凭空旋转/缩放。
+    bool eventFilter(QObject* obj, QEvent* ev) override
+    {
+#ifdef BAG_PLAYER_HAVE_VTK_VIZ
+        if (obj == view_) {
+            switch (ev->type()) {
+            case QEvent::MouseButtonPress:
+                pressed_in_view_ = true;
+                break;
+            case QEvent::MouseButtonDblClick:
+                // 双击恢复俯视初始视角：相机沿 +Z 从高处垂直看向 xy 地平面
+                // （网格所在平面），世界 +Y 恰好朝向屏幕上方。
+                pressed_in_view_ = false;
+                {
+                    renderer_->ResetCamera();   // 先对准场景包围盒，取得合适视距
+                    auto* cam = renderer_->GetActiveCamera();
+                    const double dist = cam->GetDistance();
+                    const double* f = cam->GetFocalPoint();
+                    cam->SetPosition(f[0], f[1], f[2] + dist);   // +Z 高处垂直俯视
+                    cam->SetViewUp(0.0, 1.0, 0.0);               // 屏幕上方 = +Y
+                    renderer_->ResetCameraClippingRange();
+                    if (win_)
+                        win_->Render();
+                }
+                return true;   // 吞掉双击，避免 VTK 把它当成下一次拖拽的起点
+            case QEvent::MouseButtonRelease:
+                pressed_in_view_ = false;
+                break;
+            case QEvent::MouseMove:
+                // 未在本视口内按下，却携带左键状态（外部按着拖入/残留）：
+                // 吞掉本次移动，阻止 VTK 误判为在视口内开始旋转。
+                // 未按按钮的普通悬停移动照常放行，无交互副作用。
+                if (!pressed_in_view_) {
+                    const auto* me = static_cast<const QMouseEvent*>(ev);
+                    if (me->buttons() & Qt::LeftButton)
+                        return true;
+                }
+                break;
+            case QEvent::Wheel: {
+                // mac 触控板/鼠标滚轮：接管为平滑缩放。
+                // 关键：丢弃惯性阶段（ScrollMomentum）的滚动事件——手指早已
+                // 离开触摸板，VTK 还在按固定倍率连续 Dolly，正是"没按住也乱飞"
+                // 的根源。手动滚动按 angleDelta 连续映射，避免一次一个 1.1 倍。
+                auto* we = static_cast<QWheelEvent*>(ev);
+#if defined(Q_OS_MAC)
+                if (we->phase() == Qt::ScrollMomentum)
+                    return true;   // 惯性滚轮：直接丢弃
+#endif
+                const double step = we->angleDelta().y();
+                if (step == 0.0)
+                    return true;   // 纯水平滚动：不触发缩放
+                // step>0（向上滚动）= 放大；映射到 Dolly 因子并单事件限幅
+                double f = std::exp(-step / 480.0);
+                f = std::max(0.5, std::min(2.0, f));
+                renderer_->GetActiveCamera()->Dolly(f);
+                renderer_->ResetCameraClippingRange();
+                if (win_)
+                    win_->Render();
+                return true;
+            }
+            case QEvent::NativeGesture: {
+                // macOS 原生手势（捏合/平移/滚动）：不映射到相机操作，
+                // 一律吞掉，避免被 QVTK 默认路径误解析成鼠标交互导致视角乱动。
+                // 捏合缩放待手势枚举可用后接入（当前 Qt 构建无 Magnify 枚举）。
+                return true;
+            }
+            default:
+                break;
+            }
+        }
+#else
+        (void)obj;
+        (void)ev;
+#endif
+        return QWidget::eventFilter(obj, ev);
+    }
+
 private:
 #ifdef BAG_PLAYER_HAVE_VTK_VIZ
     QVTKOpenGLNativeWidget*                 view_ = nullptr;
     vtkNew<vtkGenericOpenGLRenderWindow>    win_;
     vtkNew<vtkRenderer>                     renderer_;
-    vtkNew<vtkPoints>                       points_;
-    vtkNew<vtkCellArray>                    cells_;
-    vtkNew<vtkPolyData>                     poly_;
-    vtkNew<vtkPolyDataMapper>               mapper_;
-    vtkNew<vtkActor>                        actor_;
+    // 每个 PointCloud2 话题一个几何组：独立 polydata/mapper/actor。
+    // 用 unique_ptr 持有（vtkNew 不可拷贝），map 按话题索引。
+    struct CloudGeom {
+        vtkNew<vtkPoints>           points;
+        vtkNew<vtkCellArray>        cells;
+        vtkNew<vtkPolyData>         poly;
+        vtkNew<vtkPolyDataMapper>   mapper;
+        vtkNew<vtkActor>            actor;
+        vtkNew<vtkUnsignedCharArray> colors;   // 逐点 RGB（Color Transformer 着色）
+        bool in_scene = false;                 // 是否已加入 renderer_
+    };
+    std::map<std::string, std::unique_ptr<CloudGeom>>  geoms_;
+    vtkNew<vtkPlaneSource>                  grid_plane_;   // 地面网格源（1m 网格）
+    vtkNew<vtkPolyDataMapper>               grid_mapper_;
+    vtkNew<vtkActor>                        grid_actor_;
     vtkNew<vtkAxesActor>                    axes_;
     bool                                    framed_ = false;
 #endif
     QLabel* placeholder_ = nullptr;
+    bool    pressed_in_view_ = false;   // 交互门禁：本视口内是否按下过鼠标
 };
 
 // ==========================================================================
@@ -298,18 +558,14 @@ static void dispatch_raw(Visualize* v,
 #ifdef BAG_PLAYER_HAVE_PCL
         bag_player::PointCloud2 m;
         if (sub.decode(raw, m)) {
-            pcl::PointCloud<pcl::PointXYZ> converted;
-            const size_t pts = bag_player::to_pcl_cloud(m, converted);
-            if (pts > 0) {
-                std::vector<float> xyz;
-                xyz.reserve(pts * 3);
-                for (size_t i = 0; i < pts; ++i) {
-                    xyz.push_back(converted.points[i].x);
-                    xyz.push_back(converted.points[i].y);
-                    xyz.push_back(converted.points[i].z);
-                }
-                v->on_pointcloud(QString::fromStdString(m.topic), xyz);
-            }
+            // 与 to_pcl_cloud 同规则逐点解析，并额外提取每点强度/颜色，
+            // 供 3D 视图 Color Transformer（Intensity / RGB8 …）使用。
+            std::vector<float> xyz, intensity;
+            std::vector<uint32_t> rgba;
+            const size_t pts = bag_player::to_pc_cols(m, xyz, intensity, rgba);
+            if (pts > 0)
+                v->on_pointcloud(QString::fromStdString(m.topic),
+                                 xyz, intensity, rgba);
         }
 #endif
     }
@@ -586,7 +842,258 @@ QTreeWidgetItem* Visualize::make_display_item(const QString& topic,
     return it;
 }
 
+// ==========================================================================
+// Color Transformer 子行：PointCloud2 Display 行自带一个下拉，选择该话题
+// 点云在右侧 3D 视图中的着色方式（FlatColor / AxisColor / Intensity / RGB8）。
+// 幂等：已有该下拉则只对齐当前选择（switch_topic 后刷新绑定）；无则新建。
+// 取值写入 rows_（互斥锁保护），flush 周期渲染时按新着色方式即时重绘。
+// ==========================================================================
+void Visualize::ensure_color_row(QTreeWidgetItem* item)
+{
+    // 幂等：为 PointCloud2 行补齐四个渲染属性子行（每个 = 属性名标签 + 编辑控件）
+    //   1. Color Transformer  着色方式下拉
+    //   2. Size (Pixels)      点大小（像素）
+    //   3. Size (m)           点大小（米，>0 时按相机距离换算像素）
+    //   4. Color              FlatColor 纯色模式可选颜色（取色器）
+    // 已存在时仅同步当前值到控件；控件值变更会写回 rows_（互斥锁保护），
+    // 下一轮 flush 按新设置立即重绘，无需等待新帧。
+    if (!item)
+        return;
+    const QString topic = item->data(0, Qt::UserRole).toString();
+
+    // 读取当前话题行渲染参数：锁内拷贝出基础类型值（跨线程缓冲的 rows_
+    // 可能被后台回调同时写，绝不返回裸指针在锁外读取）。
+    struct RenderParams {
+        std::string mode;
+        int px = 2;
+        double m = 0.0;
+        float r = 0.85f, g = 0.62f, b = 0.20f;   // FlatColor 纯色
+    };
+    const auto row_params = [&]() -> RenderParams {
+        RenderParams rp;
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = rows_.find(topic.toStdString());
+        if (it != rows_.end()) {
+            rp.mode = it->second.color_transformer;
+            rp.px   = it->second.size_pixels;
+            rp.m    = it->second.size_m;
+            rp.r    = it->second.color_r;
+            rp.g    = it->second.color_g;
+            rp.b    = it->second.color_b;
+        }
+        return rp;
+    };
+    // 按钮底色 = 当前颜色、文字用对比色的样式助手（无捕获，可安全拷贝进信号）
+    const auto style_btn = [](QPushButton* b, float r, float g, float bl) {
+        const QColor c(qRound(r * 255.0f), qRound(g * 255.0f), qRound(bl * 255.0f));
+        b->setText(QStringLiteral("点击选择颜色（当前 %1）").arg(c.name()));
+        b->setStyleSheet(QStringLiteral(
+            "QPushButton { background-color: %1; color: %2;"
+            " border: 1px solid #666; border-radius: 3px; padding: 2px 6px; }")
+            .arg(c.name())
+            .arg(c.lightness() > 128 ? QStringLiteral("#000")
+                                     : QStringLiteral("#fff")));
+    };
+
+    // Color Transformer 顺序表：下拉项 = 模式名 + 中文含义（label），
+    // 存储值只用模式名（value），避免用选项文本做精确匹配。
+    static const char* kModes[]  = {"FlatColor", "AxisColor", "Intensity", "RGB8"};
+    static const char* kLabels[] = {
+        "FlatColor（纯色）",
+        "AxisColor（按坐标轴方向）",
+        "Intensity（按强度灰度）",
+        "RGB8（点云自带颜色）"};
+    const auto mode_index = [&](const std::string& m) -> int {
+        for (int k = 0; k < 4; ++k)
+            if (m == kModes[k])
+                return k;
+        return -1;
+    };
+
+    // 已有子行扫描：收集三类编辑控件并同步当前值（未建的先留待下方补建）。
+    // 每次 flush 调用都会执行，只同步不重复创建。
+    QComboBox* cb = nullptr;
+    QSpinBox* spx = nullptr;
+    QDoubleSpinBox* sm = nullptr;
+    QPushButton* cbtn = nullptr;
+    for (int i = 0; i < item->childCount(); ++i) {
+        QWidget* w = tree_->itemWidget(item->child(i), 0);
+        if (!w)
+            continue;
+        if (!cb)
+            cb  = w->findChild<QComboBox*>(QStringLiteral("ColorTransformerCombo"));
+        if (!spx)
+            spx = w->findChild<QSpinBox*>(QStringLiteral("PointSizePxSpin"));
+        if (!sm)
+            sm  = w->findChild<QDoubleSpinBox*>(QStringLiteral("PointSizeMSpin"));
+        if (!cbtn)
+            cbtn = w->findChild<QPushButton*>(QStringLiteral("FlatColorBtn"));
+    }
+    if (cb) {
+        const int idx = mode_index(row_params().mode);
+        if (idx >= 0)
+            cb->setCurrentIndex(idx);
+    }
+    if (spx) {
+        const int v = row_params().px;
+        if (spx->value() != v)
+            spx->setValue(v);
+    }
+    if (sm) {
+        const double v = row_params().m;
+        if (std::abs(sm->value() - v) > 1e-9)
+            sm->setValue(v);
+    }
+    if (cbtn) {
+        const RenderParams rp = row_params();
+        style_btn(cbtn, rp.r, rp.g, rp.b);
+    }
+    if (cb && spx && sm && cbtn)
+        return;   // 四个属性子行都已就位
+
+    // 辅助：追加"属性名标签 + 编辑控件"横跨整行的子行
+    const auto append_property_row = [&](const QString& label, const QString& tooltip,
+                                         QWidget* editor) {
+        QTreeWidgetItem* row = new QTreeWidgetItem(item);
+        row->setFlags(row->flags() & ~Qt::ItemIsEditable);
+        row->setFirstColumnSpanned(true);
+        QWidget* wrap = new QWidget(tree_);
+        auto* lay = new QHBoxLayout(wrap);
+        lay->setContentsMargins(6, 1, 6, 1);
+        lay->setSpacing(6);
+        QLabel* lab = new QLabel(label, wrap);
+        lab->setToolTip(tooltip);
+        lay->addWidget(lab);
+        lay->addWidget(editor, 1);
+        tree_->setItemWidget(row, 0, wrap);
+    };
+
+    // ---- Color Transformer（缺失时补建）----
+    if (!cb) {
+        QComboBox* ncb = new QComboBox(tree_);
+        ncb->setObjectName(QStringLiteral("ColorTransformerCombo"));
+        for (int k = 0; k < 4; ++k)
+            ncb->addItem(QString::fromUtf8(kLabels[k]));   // 每项自带中文含义
+        append_property_row(
+            QStringLiteral("Color Transformer"),
+            QStringLiteral("点云着色方式（Color Transformer）：选择用于渲染点云的颜色模式。\n"
+                           "FlatColor  单一纯色（暖橙，可在下方 Color 选项自定义）\n"
+                           "AxisColor  按坐标轴方向着色\n"
+                           "Intensity  按强度值归一化灰度\n"
+                           "RGB8       使用点云自带的颜色"),
+            ncb);
+        connect(ncb, &QComboBox::activated, this, [this, item](int index) {
+            QComboBox* box = qobject_cast<QComboBox*>(sender());
+            if (!box)
+                return;
+            const QString t = item->data(0, Qt::UserRole).toString();
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = rows_.find(t.toStdString());
+            if (it != rows_.end() && index >= 0 && index < 4)
+                it->second.color_transformer = kModes[index];   // 存模式名，不存显示文案
+        });
+        const int idx = mode_index(row_params().mode);
+        if (idx >= 0)
+            ncb->setCurrentIndex(idx);
+    }
+
+    // ---- Size (Pixels)：vtk 点精灵大小（像素）----
+    if (!spx) {
+        QSpinBox* nspx = new QSpinBox(tree_);
+        nspx->setObjectName(QStringLiteral("PointSizePxSpin"));
+        nspx->setRange(1, 32);
+        nspx->setValue(row_params().px);
+        nspx->setSuffix(QStringLiteral(" px"));
+        append_property_row(
+            QStringLiteral("Size (Pixels)"),
+            QStringLiteral("点渲染大小（像素）：点精灵在屏幕上的直径。\n"
+                           "范围 1~32，默认 2。若下方 Size (m) 大于 0 则以米为准。"),
+            nspx);
+        connect(nspx, qOverload<int>(&QSpinBox::valueChanged), this,
+                [this, item](int v) {
+                    const QString t = item->data(0, Qt::UserRole).toString();
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    auto it = rows_.find(t.toStdString());
+                    if (it != rows_.end())
+                        it->second.size_pixels = v;
+                });
+    }
+
+    // ---- Size (m)：以米为单位的点直径，>0 时按当前相机距离换算为像素 ----
+    if (!sm) {
+        QDoubleSpinBox* nsm = new QDoubleSpinBox(tree_);
+        nsm->setObjectName(QStringLiteral("PointSizeMSpin"));
+        nsm->setRange(0.0, 10.0);
+        nsm->setSingleStep(0.01);
+        nsm->setDecimals(3);
+        nsm->setValue(row_params().m);
+        nsm->setSuffix(QStringLiteral(" m"));
+        append_property_row(
+            QStringLiteral("Size (m)"),
+            QStringLiteral("以米描述的点直径：>0 时按当前相机距离换算为像素\n"
+                           "（数值越大点越大），0 表示禁用、改用 Size (Pixels)。"),
+            nsm);
+        connect(nsm, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+                [this, item](double v) {
+                    const QString t = item->data(0, Qt::UserRole).toString();
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    auto it = rows_.find(t.toStdString());
+                    if (it != rows_.end())
+                        it->second.size_m = v;
+                });
+    }
+
+    // ---- Color：FlatColor 纯色模式使用的颜色（点击弹出取色器）----
+    if (!cbtn) {
+        QPushButton* nbtn = new QPushButton(tree_);
+        nbtn->setObjectName(QStringLiteral("FlatColorBtn"));
+        append_property_row(
+            QStringLiteral("Color"),
+            QStringLiteral("FlatColor 纯色模式使用的颜色（AxisColor / Intensity / RGB8\n"
+                           "模式不受影响）。点击弹出取色器，选择后立即重绘。"),
+            nbtn);
+        const RenderParams rp = row_params();
+        style_btn(nbtn, rp.r, rp.g, rp.b);
+        connect(nbtn, &QPushButton::clicked, this,
+                [this, item, style_btn]() {
+                    const QString t = item->data(0, Qt::UserRole).toString();
+                    // 取当前颜色作为取色器初始值（锁内拷贝）
+                    float init[3] = {0.85f, 0.62f, 0.20f};
+                    {
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        auto it = rows_.find(t.toStdString());
+                        if (it != rows_.end()) {
+                            init[0] = it->second.color_r;
+                            init[1] = it->second.color_g;
+                            init[2] = it->second.color_b;
+                        }
+                    }
+                    const QColor c = QColorDialog::getColor(
+                        QColor(qRound(init[0] * 255.0f), qRound(init[1] * 255.0f),
+                               qRound(init[2] * 255.0f)),
+                        this, QStringLiteral("选择点云颜色（FlatColor 纯色）"));
+                    if (!c.isValid())
+                        return;   // 用户取消
+                    const float r = (float)c.redF(), g = (float)c.greenF(),
+                                  b = (float)c.blueF();
+                    {
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        auto it = rows_.find(t.toStdString());
+                        if (it != rows_.end()) {
+                            it->second.color_r = r;
+                            it->second.color_g = g;
+                            it->second.color_b = b;
+                        }
+                    }
+                    if (QPushButton* btn = qobject_cast<QPushButton*>(sender()))
+                        style_btn(btn, r, g, b);
+                    flush();   // 立即按新颜色重绘，不必等定时器
+                });
+    }
+}
+
 QComboBox* Visualize::combo_of(QTreeWidgetItem* item) const
+
 {
     if (!item)
         return nullptr;
@@ -594,7 +1101,8 @@ QComboBox* Visualize::combo_of(QTreeWidgetItem* item) const
         QTreeWidgetItem* ch = item->child(i);
         QWidget* w = tree_->itemWidget(ch, 0);
         if (QComboBox* cb = qobject_cast<QComboBox*>(w))
-            return cb;
+            if (cb->objectName() != QStringLiteral("ColorTransformerCombo"))
+                return cb;   // 只认话题选择下拉，跳过 Color Transformer 下拉
     }
     return nullptr;
 }
@@ -1020,6 +1528,8 @@ void Visualize::on_point(const QString& topic, double x, double y, double z)
 }
 
 void Visualize::on_pointcloud(const QString& topic, const std::vector<float>& xyz,
+                              const std::vector<float>& intensity,
+                              const std::vector<uint32_t>& rgba,
                               size_t max_points)
 {
     std::lock_guard<std::mutex> lk(mtx_);
@@ -1027,9 +1537,19 @@ void Visualize::on_pointcloud(const QString& topic, const std::vector<float>& xy
     if (it == rows_.end())
         return;   // 话题已移除：残留回调不再改写 3D 缓冲
 
-    const size_t take = std::min(xyz.size(), max_points * 3);
-    cloud_pending_.assign(xyz.begin(), xyz.begin() + (ptrdiff_t)take);
-    cloud_dirty_ = true;
+    // 每个话题写入自己独立的缓冲（cloud_pending_[topic]），不同话题的
+    // 帧互不覆盖。这是双点云话题不再交替全屏闪烁的关键一步。
+    PendingCloud& pc = cloud_pending_[topic.toStdString()];
+
+    const size_t np   = std::min(xyz.size() / 3, max_points);
+    const size_t take = np * 3;
+    pc.xyz.assign(xyz.begin(), xyz.begin() + (ptrdiff_t)take);
+    const size_t ni = std::min(intensity.size(), np);
+    pc.intensity.assign(intensity.begin(), intensity.begin() + (ptrdiff_t)ni);
+    const size_t nr = std::min(rgba.size(), np);
+    pc.rgba.assign(rgba.begin(), rgba.begin() + (ptrdiff_t)nr);
+    pc.transformer = it->second.color_transformer;   // 随该话题下拉同步（列出后取最新快照也可）
+    pc.dirty = true;
     it->second.last_info = "points " + std::to_string(take / 3);
 }
 
@@ -1060,25 +1580,55 @@ void Visualize::flush()
         long count;
         std::string data_type;
         std::string info;
+        std::string transformer;    // Color Transformer 着色方式
+        int size_pixels = 2;        // Size (Pixels)
+        double size_m = 0.0;        // Size (m)
+        float color_r = 0.85f;      // FlatColor 纯色
+        float color_g = 0.62f;
+        float color_b = 0.20f;
     };
     std::vector<RowSnap> snap;
     std::vector<std::pair<std::string, ImageFrame>> frames;
+    std::vector<ThreeDView::CloudFrame> cframes;
+    std::vector<std::string> cloud_alive;   // 当前仍订阅的点云话题（几何组存活集）
     {
         std::lock_guard<std::mutex> lk(mtx_);
         snap.reserve(rows_.size());
         for (const auto& kv : rows_)
             snap.push_back({QString::fromStdString(kv.first), kv.second.item,
                             kv.second.count, kv.second.data_type,
-                            kv.second.last_info});
+                            kv.second.last_info, kv.second.color_transformer,
+                            kv.second.size_pixels, kv.second.size_m,
+                            kv.second.color_r, kv.second.color_g, kv.second.color_b});
         for (auto& kv : image_pending_)
             if (kv.second.valid) {
                 frames.emplace_back(kv.first, kv.second);
                 kv.second.valid = false;   // 只取最新一帧，旧帧丢弃
             }
-        if (cloud_dirty_) {
-            cloud_snap_.swap(cloud_pending_);
-            cloud_pending_.clear();
-            cloud_dirty_ = false;
+        // 存活集：当前仍有点云行的话题。其余话题的残留帧/几何组会被丢弃/移除。
+        for (const auto& kv : rows_)
+            if (kv.second.data_type == "sensor_msgs/PointCloud2")
+                cloud_alive.push_back(kv.first);
+        const std::set<std::string> alive_set(cloud_alive.begin(), cloud_alive.end());
+        // 移出各话题新到帧：每话题独立缓冲,互不覆盖；
+        // 已不在订阅集内的残留帧直接丢弃（switch_topic 后旧话题停更）。
+        for (auto& kv : cloud_pending_) {
+            if (!kv.second.dirty)
+                continue;
+            kv.second.dirty = false;
+            if (!alive_set.count(kv.first)) {
+                kv.second.xyz.clear();
+                kv.second.intensity.clear();
+                kv.second.rgba.clear();
+                continue;
+            }
+            ThreeDView::CloudFrame f;
+            f.topic = kv.first;
+            f.xyz.swap(kv.second.xyz);
+            f.intensity.swap(kv.second.intensity);
+            f.rgba.swap(kv.second.rgba);
+            f.transformer = kv.second.transformer;
+            cframes.push_back(std::move(f));
         }
     }
 
@@ -1108,6 +1658,9 @@ void Visualize::flush()
         // 识别为 Image 话题后确保有图像窗口（幂等；Add 添加时类型已知会提前创建）
         if (r.data_type == "sensor_msgs/Image")
             ensure_image_view(r.topic);
+        // 识别为 PointCloud2 话题后确保有 Color Transformer 着色下拉（幂等）
+        if (r.data_type == "sensor_msgs/PointCloud2")
+            ensure_color_row(r.item);
     }
 
     // 把最新图像帧显示到对应图像窗口
@@ -1125,9 +1678,23 @@ void Visualize::flush()
         paint_image(vit->second);
     }
 
-    // 更新 3D 视图
+    // 更新 3D 视图：逐话题叠加渲染。每个话题最近一帧 + 该行最新设置
+    // （Color Transformer / Size / Color 变更后，下一轮 flush 即时生效）。
+    for (auto& f : cframes) {
+        const QString src = QString::fromStdString(f.topic);
+        for (const auto& r : snap)
+            if (r.topic == src) {
+                f.transformer = r.transformer;
+                f.size_pixels = r.size_pixels;
+                f.size_m = r.size_m;
+                f.color_r = r.color_r;
+                f.color_g = r.color_g;
+                f.color_b = r.color_b;
+                break;
+            }
+    }
     if (view3d_)
-        view3d_->set_cloud(cloud_snap_);
+        view3d_->set_clouds(std::move(cframes), cloud_alive);
 }
 
 // ==========================================================================

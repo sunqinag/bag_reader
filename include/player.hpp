@@ -1083,6 +1083,89 @@ static inline size_t to_pcl_cloud(const PointCloud2& msg,
     cloud.resize(out);
     return (size_t)out;
 }
+// 把 PointCloud2 按与 to_pcl_cloud 相同的字段/过滤规则解析为点云及其
+// 着色辅助数据。返回有效点数；xyz 为交错 x,y,z；intensity/rgba 与有效点
+// 一一对应（无对应字段时分别为 NaN / 0，长度仍与点数一致），
+// 方便渲染端按索引直接取用。
+static inline size_t to_pc_cols(const PointCloud2& msg,
+                                std::vector<float>& xyz,
+                                std::vector<float>& intensity,
+                                std::vector<uint32_t>& rgba)
+{
+    xyz.clear(); intensity.clear(); rgba.clear();
+    if (msg.data.empty() || msg.point_step == 0)
+        return 0;
+
+    uint32_t off_x=0, off_y=0, off_z=0, off_i=0, off_c=0;
+    uint8_t  t_x=0,  t_y=0,  t_z=0,  t_i=0,  t_c=0;
+    bool hx=false, hy=false, hz=false, hi=false, hc=false;
+    for (size_t i = 0; i < msg.fields.size(); ++i) {
+        const PointField& f = msg.fields[i];
+        if (f.count == 0)
+            continue;
+        if      (f.name == "x") { off_x = f.offset; t_x = f.datatype; hx = true; }
+        else if (f.name == "y") { off_y = f.offset; t_y = f.datatype; hy = true; }
+        else if (f.name == "z") { off_z = f.offset; t_z = f.datatype; hz = true; }
+        else if (f.name == "intensity") { off_i = f.offset; t_i = f.datatype; hi = true; }
+        else if (f.name == "rgb" || f.name == "rgba") { off_c = f.offset; t_c = f.datatype; hc = true; }
+    }
+    if (!(hx && hy && hz))
+        return 0;
+
+    const uint64_t n = (uint64_t)msg.height * (uint64_t)msg.width;
+    if (msg.data.size() < (size_t)msg.point_step * (size_t)n)
+        return 0;
+    const float fnan = std::numeric_limits<float>::quiet_NaN();
+    xyz.reserve((size_t)n * 3); intensity.reserve((size_t)n); rgba.reserve((size_t)n);
+    for (size_t i = 0; i < (size_t)n; ++i) {
+        const size_t base = i * (size_t)msg.point_step;
+        double vx, vy, vz;
+        if (!parse_field_number(msg.data, base + off_x, t_x, msg.is_bigendian, vx) ||
+            !parse_field_number(msg.data, base + off_y, t_y, msg.is_bigendian, vy) ||
+            !parse_field_number(msg.data, base + off_z, t_z, msg.is_bigendian, vz))
+            return xyz.size() / 3;
+        const float fx = (float)vx, fy = (float)vy, fz = (float)vz;
+        if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz))
+            continue;   // NaN/Inf 无效点：跳过，保持与 to_pcl_cloud 一致
+        xyz.push_back(fx); xyz.push_back(fy); xyz.push_back(fz);
+
+        if (hi) {
+            double vi;
+            if (parse_field_number(msg.data, base + off_i, t_i,
+                                   msg.is_bigendian, vi))
+                intensity.push_back((float)vi);
+            else
+                intensity.push_back(fnan);
+        } else {
+            intensity.push_back(fnan);
+        }
+
+        if (hc) {
+            // rgb/rgba 常见为 UINT32 打包（0x00RRGGBB）或 FLOAT32 位模式：
+            // 直接取原始位模式还原颜色，避免经 double 丢失精度。
+            uint32_t v = 0;
+            if (t_c == 6 || t_c == 7) {
+                const uint8_t* b = (const uint8_t*)&msg.data[base + off_c];
+                if (msg.is_bigendian)
+                    v = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+                        ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+                else
+                    v = ((uint32_t)b[3] << 24) | ((uint32_t)b[2] << 16) |
+                        ((uint32_t)b[1] << 8) | (uint32_t)b[0];
+            } else {
+                double vd;
+                if (parse_field_number(msg.data, base + off_c, t_c,
+                                       msg.is_bigendian, vd))
+                    v = (uint32_t)vd;
+            }
+            rgba.push_back(v);
+        } else {
+            rgba.push_back(0);
+        }
+    }
+    return xyz.size() / 3;
+}
+
 #endif // BAG_PLAYER_HAVE_PCL
 
 // ---- 具体消息类型的字段读取器（按 msg_def 逐字段匹配名字）---------------
