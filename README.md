@@ -3,7 +3,7 @@
 仿照 `rosbag play` / `rosbag subscribe` 模型拆分的 **ROS1 bag 文件播放器**:
 
 - **bag_reader(发布端)**: 解析 `.bag` 文件(文件头 / chunk / 连接索引 / 消息索引),通过 TCP 将消息流式发布给订阅端。
-- **bag_subscriber(订阅端)**: 通过 TCP 订阅发布端数据,自动反序列化,图像用 OpenCV 可视化。
+- **bag_subscriber(订阅端)**: 通过 TCP 订阅发布端数据,自动反序列化;图像消息用 OpenCV 窗口显示,点云消息(PointCloud2)转为 PCL 点云后用 `PCLVisualizer` 实时渲染。
 
 核心功能以 `player.hpp`(header-only) + 底层 `bag_rdr`(静态库)的形式对外暴露,
 支持安装到本地后由其他 CMake 工程通过 `find_package(bag_reader)` 导入复用。
@@ -16,15 +16,16 @@
 ├── cmake/
 │   └── bag_readerConfig.cmake.in   # find_package 入口模板(转发 OpenCV/lz4 依赖)
 ├── include/
-│   └── player.hpp                  # 公共 API:Publisher / Subscriber / to_cv_mat
+│   └── player.hpp                  # 公共 API:Publisher / Subscriber / to_cv_mat / to_pcl_cloud
 ├── src/
 │   ├── publish.cpp                 # 可执行程序 bag_reader(发布端)
 │   └── subscribe.cpp               # 可执行程序 bag_subscriber(订阅端)
 ├── third_party/
 │   └── bag_rdr/                    # ROS1 bag 解析核心(静态库 bag_rdr)
 └── tools/
-    ├── gen_test_bag.py             # 生成测试用 bag
-    └── gen_img_bag.py              # 生成含图像的 bag
+    ├── gen_test_bag.py             # 生成含 /imu0 /cam0 /cam1 /leica 话题的 bag
+    ├── gen_img_bag.py              # 生成含图像的 bag
+    └── gen_cloud_bag.py            # 生成含 sensor_msgs/PointCloud2 的点云 bag
 ```
 
 ## 依赖
@@ -34,13 +35,20 @@
 | OpenCV(core/imgproc,highgui) | `to_cv_mat` 解码、订阅端可视化 | `brew install opencv` |
 | lz4 | bag 数据解压 | `brew install lz4` |
 | bz2 | bag 数据解压 | 系统自带 |
+| PCL(common,visualization,可选) | 点云转换 `to_pcl_cloud()` 与 PCL 查看器 | `brew install pcl` |
+
+PCL 为**可选依赖**：CMake 会探测 `find_package(PCL)`。
+
+- 找到 `PCL common` → 启用 `to_pcl_cloud()`（PointCloud2 → pcl::PointCloud）；
+- 同时找到 `common + visualization` → 额外启用订阅端点云查看器（宏 `BAG_PLAYER_HAVE_PCL_VIZ`）；
+- 找不到 PCL → 点云转换与查看器均禁用，不影响其余功能。
 
 ## 编译与安装
 
 ```bash
 cd bag_reader
 
-# 1. 配置(自动发现 OpenCV / lz4)
+# 1. 配置(自动发现 OpenCV / lz4 / PCL)
 cmake -S . -B build
 
 # 2. 编译
@@ -78,8 +86,11 @@ cmake --install build               # 等价于 cmake --install build --prefix /
 先准备一个 bag。可以用仓库内脚本生成测试数据:
 
 ```bash
-python3 tools/gen_test_bag.py       # 生成含 /imu0 /cam0 /cam1 /leica 话题的 bag
-python3 tools/gen_img_bag.py        # 生成含图像话题的 bag
+python3 tools/gen_test_bag.py            # 生成含 /imu0 /cam0 /cam1 /leica 话题的 bag
+python3 tools/gen_img_bag.py             # 生成含图像话题的 bag
+python3 tools/gen_cloud_bag.py           # 生成含点云话题的 bag(话题默认 /points_raw)
+python3 tools/gen_cloud_bag.py --topic /velodyne_points /tmp/cloud.bag   # 指定话题(配内置订阅端)
+python3 tools/gen_cloud_bag.py --nan --topic /velodyne_points /tmp/cloud_nan.bag  # 部分点为 NaN/Inf 无效点
 ```
 
 启动发布端(解析并流式发布),使用子命令形式:
@@ -89,6 +100,8 @@ python3 tools/gen_img_bag.py        # 生成含图像话题的 bag
 bag_reader play /path/to/file.bag
 # 带选项播放:2 倍速,跳过开头 5 秒
 bag_reader play rate 2 start 5 /path/to/file.bag
+# 只播放 /velodyne_points 一个话题(可多次指定 topic 过滤)
+bag_reader play topic /velodyne_points /path/to/file.bag
 # 或使用安装后的可执行文件
 ~/.local/bin/bag_reader play /path/to/file.bag
 # 只输入 bag_reader(不带子命令)会打印帮助信息
@@ -110,12 +123,12 @@ bag_reader
 | `rate <x>` | 播放倍速(默认 1.0,如 `2` 表示 2 倍速) |
 | `start <sec>` | 跳过开头 N 秒再播放 |
 | `no-wait` | 尽快迭代,不等待真实时间(倍速忽略) |
+| `topic <name>` | 只发布指定话题(可重复出现;订阅端会协商匹配的话题) |
 
-发布端启动后会监听一个自动分配的 TCP 端口,并**阻塞等待**订阅端连接
-(发布端与订阅端互相等待,任意一端先启动都可以):
+发布端启动后会监听一个自动分配的 TCP 端口(从 11411 起找空闲端口),并**阻塞等待**订阅端连接:
 
 ```
-listening     : tcp://0.0.0.0:16218
+listening     : tcp://0.0.0.0:11411
 waiting for a subscriber to connect...
 ```
 
@@ -138,8 +151,22 @@ waiting for a subscriber to connect...
 bag_subscriber
 ```
 
-无需任何参数 —— 自动扫描本机发布端端口并连接,自动订阅发布端声明的全部话题,
-图像话题用 OpenCV 窗口显示,其余话题打印消息字段。
+无需任何参数 —— 自动扫描本机发布端端口并连接。内置订阅端采用**显式静态订阅器写法**(与 `src/subscribe.cpp` 一一对应),固定订阅以下话题:
+
+| 话题 | 消息类型 | 处理方式 |
+| --- | --- | --- |
+| `/imu/data` | sensor_msgs/Imu | 打印四元数 / 角速度 / 加速度 |
+| `/zed2/camera/left/image_raw` | sensor_msgs/Image | OpenCV 窗口显示 |
+| `/zed2/camera/right/image_raw` | sensor_msgs/Image | OpenCV 窗口显示 |
+| `/leica/position` | geometry_msgs/PointStamped | 打印坐标 |
+| `/velodyne_points` | sensor_msgs/PointCloud2 | PCL 查看器实时渲染(**需编译时启用 PCL + VTK**) |
+
+点云渲染行为:
+- 按 `PointField` 布局逐点解析 x / y / z(**NaN / Inf 无效点自动过滤**);
+- 首帧有效点云到达后自动 `resetCamera()` 对准数据包围盒,并放宽近/远裁剪面,
+  避免范围大的点云(如 Velodyne)落到视野外或显示为黑屏;
+- 点大小 2px,深色背景;窗口标题为话题名;
+- 关闭点云窗口或按 `ESC` 可结束订阅。
 
 ### 方式二:在自己的程序中订阅
 
@@ -151,17 +178,18 @@ bag_subscriber
 
 // 回调签名必须是:bool cb(const MSG&) —— 参数为 const 引用
 // 回调参数类型决定该 topic 反序列化成的消息结构:
-//   const Imu&           -> /imu0            传感器 IMU
-//   const Image&         -> 图像话题          可转 cv::Mat 显示
-//   const PointStamped&  -> /leica/position  激光雷达坐标
+//   const Imu&           -> /imu/data          传感器 IMU
+//   const Image&         -> 图像话题            可转 cv::Mat 显示
+//   const PointStamped&  -> /leica/position    激光雷达坐标
+//   const PointCloud2&   -> 点云话题            可转 PCL 点云渲染
 
-static bool on_imu0(const bag_player::Imu& msg)
+static bool callback_imu0(const bag_player::Imu& msg)
 {
     printf("imu: t=%.6f\n", (double)msg.sec + (double)msg.nsec * 1e-9);
     return true;                       // 返回 false 可中止接收
 }
 
-static bool on_cam0(const bag_player::Image& msg)
+static bool callback_cam0(const bag_player::Image& msg)
 {
     cv::Mat frame = bag_player::to_cv_mat(msg);   // 原始字节 -> cv::Mat
     if (!frame.empty()) {
@@ -171,16 +199,29 @@ static bool on_cam0(const bag_player::Image& msg)
     return true;
 }
 
+static bool callback_cloud(const bag_player::PointCloud2& msg)
+{
+    pcl::PointCloud<pcl::PointXYZ> cloud;
+    size_t pts = bag_player::to_pcl_cloud(msg, cloud);   // 按布局转 PCL;NaN/Inf 已过滤
+    printf("cloud: %zu valid points\n", pts);
+    return true;                       // 交给你自己的渲染/处理逻辑
+}
+
 int main()
 {
     bag_player::Subscriber sub;
-    sub.subscribe("/imu0", on_imu0);              // 订阅 topic,一个 Subscriber 可接多个话题
-    sub.subscribe("/cam0/image_raw", on_cam0);
+    sub.subscribe("/imu/data", callback_imu0);                     // 一步订阅
+    sub.subscribe("/cam0/image_raw", callback_cam0);
+    sub.subscribe("/velodyne_points", callback_cloud);             // 点云(需启用 PCL)
 
-    sub.wait();                                  // 阻塞等待订阅结束(或 is_active() 轮询)
+    sub.wait();                          // 阻塞等待订阅结束(或 is_active() 轮询)
     return 0;
 }
 ```
+
+> 注:`to_pcl_cloud` 只有编译时找到 PCL(`BAG_PLAYER_HAVE_PCL`)才存在;使用前用
+> `#ifdef BAG_PLAYER_HAVE_PCL` 保护,或让工程依赖链接了 `bag_reader::bag_player`
+> 且环境装有 PCL 即可。
 
 常用接口:
 
@@ -191,6 +232,7 @@ int main()
 | `wait()` | 阻塞等待后台线程结束 |
 | `disconnect()` | 主动断开并停止接收 |
 | `bag_player::to_cv_mat(const Image&)` | 图像消息转 `cv::Mat`(编码不支持时返回空 Mat) |
+| `bag_player::to_pcl_cloud(const PointCloud2&, pcl::PointCloud<pcl::PointXYZ>&)` | 点云按 PointField 布局转 PCL,过滤 NaN/Inf,返回有效点数 |
 
 ## 在 CMake 工程中导入
 
@@ -234,7 +276,7 @@ target_link_libraries(my_app PRIVATE bag_reader::bag_player)
 
 | 目标 | 说明 |
 | --- | --- |
-| `bag_reader::bag_player` | 推荐。完整 player.hpp API,依赖 bag_rdr + OpenCV core/imgproc |
+| `bag_reader::bag_player` | 完整 player.hpp API,依赖 bag_rdr + OpenCV core/imgproc(找到 PCL 时追加 pcl_common) |
 | `bag_reader::bag_rdr` | 仅 ROS1 bag 解析(lz4 + bz2),无网络 / 无可视化 |
 
 ## 常见问题
@@ -242,3 +284,8 @@ target_link_libraries(my_app PRIVATE bag_reader::bag_player)
 - **找不到 `bag_reader`**:`Could not find bag_reader` → 检查 `CMAKE_PREFIX_PATH` 是否指向安装目录。
 - **版本更新**:在 bag_reader 工程目录重新 `cmake --install build` 即可覆盖旧文件。
 - **链接 HighGUI 报错**:见上文"完整示例"的注意项,显式链接 `opencv_highgui`。
+- **点云窗口黑屏 / 看不到点**:先看订阅端终端 `points=N` 打印——
+  - `points=0`:解析失败,检查该点云是否有 x/y/z 字段;
+  - `points>0` 但黑屏:确认是否首帧自动对准视角生效(重新订阅一次);
+    若坐标范围异常巨大(如 `1e+06` 量级),说明数据本身带大气位偏移,需在渲染侧再处理。
+- **消息数远少于 bag 总数**:发布端与订阅端采用 TCP 实时流式,订阅端需在播放期间保持连接;`no-wait` 模式会尽快播完,可先用 `rate 2` 之类倍速播放观察。

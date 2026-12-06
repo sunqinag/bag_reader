@@ -6,11 +6,11 @@
 //   sub.subscribe(topic, callback_func);  // ② 一步完成订阅
 // callback_func 为外部实现的回调函数。subscribe 根据回调参数类型自动把原始
 // net_message 解码为对应的消息结构：
-//   on_imu0(const Imu&)           -> /imu/data                 (sensor_msgs/Imu)
-//   on_cam1(const Image&)         -> /zed2/camera/left/image_raw  (sensor_msgs/Image)
-//   on_cam0(const Image&)         -> /zed2/camera/right/image_raw (sensor_msgs/Image)
-//   on_leica(const PointStamped&) -> /leica/position            (geometry_msgs/PointStamped)
-//   on_cloud(const PointCloud2&)  -> /velodyne_points           (sensor_msgs/PointCloud2)
+//   callback_imu0(const Imu&)           -> /imu/data                 (sensor_msgs/Imu)
+//   callback_cam1(const Image&)         -> /zed2/camera/left/image_raw  (sensor_msgs/Image)
+//   callback_cam0(const Image&)         -> /zed2/camera/right/image_raw (sensor_msgs/Image)
+//   callback_leica(const PointStamped&) -> /leica/position            (geometry_msgs/PointStamped)
+//   callback_cloud(const PointCloud2&)  -> /velodyne_points           (sensor_msgs/PointCloud2)
 // subscribe 内部自动完成 TCP 握手 + 后台接收线程 + 消息缓存 + 解码 + 回调派发，
 // 调用方无需创建/join 任何线程，等待须用 sub.wait()。
 //
@@ -69,7 +69,7 @@ struct ctx_t {
 static ctx_t ctx;
 
 // ---- 各 topic 的回调函数：外部实现，直接接收该 topic 对应的消息结构 ----
-static bool on_imu0(const bag_player::Imu& msg)
+static bool callback_imu0(const bag_player::Imu& msg)
 {
     ++n_imu0;
     std::lock_guard<std::mutex> lk(ctx.print_mtx);
@@ -84,7 +84,7 @@ static bool on_imu0(const bag_player::Imu& msg)
     return true;
 }
 
-static bool on_cam1(const bag_player::Image& msg)
+static bool callback_cam1(const bag_player::Image& msg)
 {
     ++n_cam1;
     ++img_cam1;
@@ -97,7 +97,7 @@ static bool on_cam1(const bag_player::Image& msg)
     return true;
 }
 
-static bool on_cam0(const bag_player::Image& msg)
+static bool callback_cam0(const bag_player::Image& msg)
 {
     ++n_cam0;
     ++img_cam0;
@@ -110,7 +110,7 @@ static bool on_cam0(const bag_player::Image& msg)
     return true;
 }
 
-static bool on_leica(const bag_player::PointStamped& msg)
+static bool callback_leica(const bag_player::PointStamped& msg)
 {
     ++n_leica;
     std::lock_guard<std::mutex> lk(ctx.print_mtx);
@@ -135,7 +135,7 @@ static bool cloud_framed = false;                // 首帧有效点云是否已�
 
 // 点云回调：msg 已由 decode 自动解析为 PointCloud2；这里按 PointField 布局
 // 提取 XYZ 并转成 pcl::PointCloud<pcl::PointXYZ>，交给主线程的查看器更新。
-static bool on_cloud(const bag_player::PointCloud2& msg)
+static bool callback_cloud(const bag_player::PointCloud2& msg)
 {
     pcl::PointCloud<pcl::PointXYZ>::Ptr converted(new pcl::PointCloud<pcl::PointXYZ>);
     size_t pts = bag_player::to_pcl_cloud(msg, *converted);
@@ -236,29 +236,29 @@ int main()
 #endif
 
     // ---- 逐个订阅：sub.subscribe(topic, callback_func) 一步完成 ----
-    if (!imu0_sub.subscribe("/imu/data", on_imu0))
+    if (!imu0_sub.subscribe("/imu/data", callback_imu0))
         return EXIT_FAILURE;
 
-    if (!cam1_sub.subscribe("/zed2/camera/left/image_raw", on_cam1)) {
+    if (!cam1_sub.subscribe("/zed2/camera/left/image_raw", callback_cam1)) {
         disconnect_all();
         wait_all();
         return EXIT_FAILURE;
     }
 
-    if (!cam0_sub.subscribe("/zed2/camera/right/image_raw", on_cam0)) {
+    if (!cam0_sub.subscribe("/zed2/camera/right/image_raw", callback_cam0)) {
         disconnect_all();
         wait_all();
         return EXIT_FAILURE;
     }
 
-    if (!leica_sub.subscribe("/leica/position", on_leica)) {
+    if (!leica_sub.subscribe("/leica/position", callback_leica)) {
         disconnect_all();
         wait_all();
         return EXIT_FAILURE;
     }
 
 #ifdef BAG_PLAYER_HAVE_PCL_VIZ
-    // 点云也走显式写法：subscribe(topic, on_cloud) 一步订阅，与上方四个话题对称。
+    // 点云也走显式写法：subscribe(topic, callback_cloud) 一步订阅，与上方四个话题对称。
     // 先建查看器再订阅，保证回调触发时窗口已就绪；PCLVisualizer 只能由
     // 创建它的线程（本主线程）操作。
     cloud_viewer.reset(new pcl::visualization::PCLVisualizer("/velodyne_points"));
@@ -269,7 +269,7 @@ int main()
         pcl::visualization::PCL_VISUALIZER_POINT_SIZE, 2, "cloud");
     cloud_viewer->initCameraParameters();
 
-    if (!cloud_sub.subscribe("/velodyne_points", on_cloud)) {
+    if (!cloud_sub.subscribe("/velodyne_points", callback_cloud)) {
         disconnect_all();
         wait_all();
         return EXIT_FAILURE;

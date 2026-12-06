@@ -31,6 +31,27 @@ else()
     message(STATUS "PCL not found: PointCloud2 -> PCL conversion (to_pcl_cloud) disabled")
 endif()
 
+# 可选依赖：Qt6（Widgets）。visualize 程序基于 Qt 构建 GUI。
+# 未找到 Qt 时跳过 visualize 目标，不影响其余功能。
+find_package(Qt6 QUIET COMPONENTS Widgets OpenGLWidgets)
+if(Qt6_FOUND)
+    message(STATUS "Qt6 found: visualize (Qt Widgets demo) enabled")
+else()
+    message(STATUS "Qt6 not found: visualize target skipped")
+endif()
+
+# 可选依赖：VTK（GUISupportQt）。visualize 右半 3D 区域使用 QVTKOpenGLNativeWidget
+# 内嵌 VTK 渲染器（与 rviz 同技术栈）。未找到时 visualize 仍可构建，3D 区域
+# 退化为占位面板（仅不影响界面框架本身）。
+if(Qt6_FOUND)
+    find_package(VTK QUIET COMPONENTS GUISupportQt)
+    if(VTK_FOUND AND VTK_GUISupportQt_FOUND)
+        message(STATUS "VTK GUISupportQt found: visualize 3D view enabled")
+    else()
+        message(STATUS "VTK GUISupportQt not found: visualize 3D view disabled (placeholder only)")
+    endif()
+endif()
+
 # 公共同有定义：bag_rdr 独立模式 + 系统 lz4（HEADER 解析时必须同时成立）。
 set(BAG_COMMON_DEFS
     BAG_RDR_NO_ROS
@@ -103,6 +124,27 @@ if(PCL_FOUND AND PCL_VISUALIZATION_FOUND)
 endif()
 
 # ==========================================================================
+# visualize：基于 Qt Widgets 的独立可视化程序  ->  可执行名 rviz。
+# 对应 src/visualize.cpp。仿 rviz 布局：左半信息列表 + 右半 3D 视图
+# （QVTKOpenGLNativeWidget 内嵌 VTK 渲染器）。
+# 需要 Qt6（见上方探测），未找到 Qt6 时该目标不生成。
+# ==========================================================================
+if(Qt6_FOUND)
+    add_executable(rviz
+        src/visualize.cpp
+        include/visualize.h)
+    set_target_properties(rviz PROPERTIES AUTOMOC ON)   # Q_OBJECT 需要 moc
+    target_link_libraries(rviz PRIVATE
+        bag_player
+        Qt6::Widgets Qt6::OpenGLWidgets)
+    target_compile_features(rviz PRIVATE cxx_std_17)
+    if(VTK_FOUND AND VTK_GUISupportQt_FOUND)
+        target_compile_definitions(rviz PRIVATE BAG_PLAYER_HAVE_VTK_VIZ)
+        target_link_libraries(rviz PRIVATE VTK::GUISupportQt VTK::RenderingAnnotation)
+    endif()
+endif()
+
+# ==========================================================================
 # 安装与导出：让本工程可安装到本地并由其他 CMake 工程通过 find_package 导入。
 #
 #   构建并安装：
@@ -135,6 +177,10 @@ install(TARGETS bag_rdr bag_player
         INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(TARGETS bag_reader bag_subscriber
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(Qt6_FOUND)
+    install(TARGETS rviz
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 
 # 导出目标：find_package 后得到 bag_reader::bag_rdr / bag_reader::bag_player
 install(EXPORT bag_readerTargets

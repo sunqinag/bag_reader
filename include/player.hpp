@@ -1295,35 +1295,24 @@ public:
     uint16_t port() const { return port_; }
     bool has_listener() const { return listen_fd_ >= 0; }
 
-    // 接受所有订阅端连接：先阻塞等第一个订阅端连入，之后在较短的空闲窗口内
-    // 继续接受更多订阅端（每个 topic 对应一个 Subscriber / 一条连接）。
-    // 返回已接受的客户端数量；失败返回 -1。
-    int accept_clients()
+    // 接受订阅端连接：
+    //   first_timeout_ms   等待第一个订阅端连入的最长时间（毫秒）。
+    //                       -1 = 无限等待（传统"先订阅后播放"模式）；
+    //                       >=0 = 最多等这么久，等不到也立即返回，调用方可随即
+    //                             开始播放（播放期间仍会继续接受新连入的订阅端）。
+    //   settle_window_ms   首个连接之后、继续收集更多订阅端的空闲窗口（毫秒）。
+    // 每接受一个订阅端都会立即下发其连接表。返回已接受的客户端数量；失败返回 -1。
+    int accept_clients(int first_timeout_ms = -1, int settle_window_ms = 800)
     {
         if (listen_fd_ < 0)
             return -1;
 
-        // 1) 等待第一个订阅端（无超时：发布端本来就是等订阅端启动）
-        sockaddr_in cli;
-        socklen_t clen = sizeof(cli);
-        int first = ::accept(listen_fd_, (sockaddr*)&cli, &clen);
-        if (first < 0) {
-            perror("accept");
-            return -1;
-        }
-        printf("subscriber    : connected\n");
-        fflush(stdout);
-        if (!add_client(first)) {
-            ::close(first);
-            return -1;
-        }
-        // 立即下发该客户端的连接表，使其 subscribe() 马上返回，
-        // 订阅端才能接着发起下一个 topic 的订阅。
-        send_connection_table_to(clients_.back());
+        // 1) 等待第一个订阅端（first_timeout_ms < 0 时无限等待）
+        if (accept_one_within(first_timeout_ms))
+            send_connection_table_to(clients_.back());
 
-        // 2) 空闲窗口（800ms）内继续接受其余订阅端；
-        //    每接受一个也立即下发连接表。
-        while (accept_one_within(800))
+        // 2) 空闲窗口内继续接受其余订阅端；每接受一个也立即下发连接表。
+        while (accept_one_within(settle_window_ms))
             send_connection_table_to(clients_.back());
         return (int)clients_.size();
     }
@@ -1359,15 +1348,20 @@ private:
     }
 
     // 在 timeout_ms 空闲窗口内尝试接受一个新订阅端；无新连接返回 false。
+    // timeout_ms < 0 表示无限等待（阻塞直到有连接）。
     bool accept_one_within(int timeout_ms)
     {
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(listen_fd_, &rfds);
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        int s = ::select(listen_fd_ + 1, &rfds, nullptr, nullptr, &tv);
+        struct timeval tv_storage;
+        struct timeval* tv = nullptr;   // nullptr = 无限等待
+        if (timeout_ms >= 0) {
+            tv_storage.tv_sec = timeout_ms / 1000;
+            tv_storage.tv_usec = (timeout_ms % 1000) * 1000;
+            tv = &tv_storage;
+        }
+        int s = ::select(listen_fd_ + 1, &rfds, nullptr, nullptr, tv);
         if (s <= 0 || !FD_ISSET(listen_fd_, &rfds))
             return false;
         sockaddr_in cli;
@@ -1436,14 +1430,10 @@ public:
     }
 
     // 按时间线播放 bag 并向已连接客户端流式推送消息帧，结束后发送 END 帧。
-    // 返回实际发送的消息条数；-1 表示无客户端/网络错误。
+    // 启动即进入数据处理并推进进度（不等待订阅端）；新连入的订阅端被随时接受，
+    // 只接收其连入之后的后续消息（实时流式语义）。返回实际推送的消息条数。
     long play()
     {
-        if (clients_.empty()) {
-            fprintf(stderr, "error: no subscribed client connected\n");
-            return -1;
-        }
-
         bag_rdr::view view = bag_.get_view();
         if (!opts_.topics.empty())
             view.set_topics(opts_.topics);
@@ -1456,19 +1446,66 @@ public:
             ? start_time() + opts_.start_offset : start_time();
         const auto wall_start = std::chrono::steady_clock::now();
 
-        // ---- 实时进度：当前时间 / 结束时间 + 已发送 / 总消息数 ----
+        // ---- 处理/播放进度基准：总时间跨度 / 结束时间 / 总消息数 ----
         const long total = (long)total_messages();
+        const double total_span = std::max(end_time() - play_start, 1e-9);
         const double end_t = end_time();
 
-        long sent = 0;
+        // ---- 启动状态提示：不等待订阅端，立即进入数据处理进度 ----
+        int live0 = 0;
+        for (auto& c : clients_)
+            if (c.fd >= 0)
+                ++live0;
+        const char* realtime_note = opts_.no_wait
+            ? " (no-wait: no real-time pacing)" : "";
+        printf(">> play     : t=[%.3f, %.3f] s, %ld msgs%s\n",
+               play_start, end_t, total, realtime_note);
+        if (live0 > 0)
+            printf(">> streaming: %d subscriber(s) connected - publishing to them now\n", live0);
+        else
+            printf(">> scanning : no subscriber yet - processing data; will publish once a subscriber connects\n");
+        fflush(stdout);
+
+        long sent = 0;          // 已实际发布（推送给订阅端）的消息条数
+        long processed = 0;     // 已处理（数据进度）的消息条数
+        auto last_accept_check = std::chrono::steady_clock::now();
+        auto last_progress = std::chrono::steady_clock::now();
+
         for (const auto& msg : view) {
+            // 接受新连入的订阅端并立即下发连接表；只有真实订阅者（非枚举用
+            // 空订阅的临时连接）才打印发布提示。
+            auto accept_any = [&]() {
+                if (accept_one_within(0)) {
+                    send_connection_table_to(clients_.back());
+                    if (!clients_.back().subscribed.empty()) {
+                        printf("\n>> subscriber connected: publishing subsequent messages from t=%.3f s\n",
+                               msg.stamp.to_double());
+                        fflush(stdout);
+                    }
+                }
+            };
+
             if (!opts_.no_wait) {
                 double target = (msg.stamp.to_double() - play_start) / opts_.rate;
-                double wall_now = std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - wall_start).count();
-                if (target > wall_now)
-                    std::this_thread::sleep_for(
-                        std::chrono::duration<double>(target - wall_now));
+                // 实时节流切小片：长等待期间穿插接受新订阅端连接
+                // （GUI 的 Add 对话框枚举话题时以空订阅临时连入，稍后即断开）。
+                while (true) {
+                    const double wall_now = std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - wall_start).count();
+                    const double remain = target - wall_now;
+                    if (remain <= 0.0)
+                        break;
+                    std::this_thread::sleep_for(std::chrono::duration<double>(
+                        std::min(remain, 0.010)));
+                    accept_any();
+                }
+            }
+            // 每条消息之间限频探测一次新连接（实时追帧/no_wait 消息极密时，
+            // 上面的睡眠分片几乎不执行，这里保证仍能及时响应新连接）。
+            const auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration<double>(now - last_accept_check).count() >= 0.02) {
+                accept_any();
+                last_accept_check = now;
             }
 
             const std::string t = msg.topic().to_string();
@@ -1497,19 +1534,33 @@ public:
                     c.fd = -1;   // 客户端断开：标记并从后续广播中略过
                 }
             }
-            if (!any_sent)
-                continue;
-            ++sent;
+            if (any_sent)
+                ++sent;
+            ++processed;
 
-            // ---- 实时进度：每条消息发出后立即更新「当前时间 / 结束时间」，\r 覆盖同一行 ----
-            printf("\rt=%.3f / %.3f s  %ld / %ld msgs  ",
-                   msg.stamp.to_double(), end_t, sent, total);
-            fflush(stdout);
+            // ---- 数据进度：无论有无订阅端都在推进，限频 ~10Hz 覆盖同一行 ----
+            const auto now2 = std::chrono::steady_clock::now();
+            if (std::chrono::duration<double>(now2 - last_progress).count() >= 0.10) {
+                int live = 0;
+                for (const auto& c : clients_)
+                    if (c.fd >= 0)
+                        ++live;
+                const double pct = std::min(
+                    (msg.stamp.to_double() - play_start) / total_span * 100.0, 100.0);
+                printf("\rt=%.3f / %.3f s  %6.2f%%  %ld / %ld msgs  delivered %ld  conn %d  ",
+                       msg.stamp.to_double(), end_t, pct, processed, total, sent, live);
+                fflush(stdout);
+                last_progress = now2;
+            }
         }
 
         // 结束：补最终状态并换行，避免与后续输出粘连
-        printf("\rt=%.3f / %.3f s  %ld / %ld msgs\n",
-               end_t, end_t, sent, total);
+        int live_end = 0;
+        for (const auto& c : clients_)
+            if (c.fd >= 0)
+                ++live_end;
+        printf("\rt=%.3f / %.3f s  100.00%%  %ld / %ld msgs  delivered %ld  conn %d\n",
+               end_t, end_t, total, total, sent, live_end);
         fflush(stdout);
 
         for (auto& c : clients_) {
@@ -1656,11 +1707,28 @@ public:
         }
     }
 
+    // 枚举发布端当前连接表中的全部可用 topic（topic + datatype 列表）。
+    // 原理：连接发布端并以空订阅列表握手 —— 发布端对空订阅回传全量连接表，
+    // 拿到表后立即断开，不接收任何消息帧。发布端未启动（超过 wait_timeout_sec）
+    // 或排空后返回 false，out 清空。
+    static bool list_all_topics(std::vector<std::pair<std::string, std::string>>& out,
+                                double wait_timeout_sec = 0.0)
+    {
+        out.clear();
+        Subscriber tmp;
+        if (!tmp.subscribe(kDefaultHost, std::vector<std::string>(), wait_timeout_sec))
+            return false;
+        for (const auto& kv : tmp.topic_type_)
+            out.push_back(kv);
+        tmp.disconnect();
+        return true;
+    }
+
     // ROS1 风格：subscribe(topic, cb) 一步订阅，回调参数决定反序列化目标。
     // 回调签名末尾参数即为该 topic 的消息结构：
-    //   on_imu0(const Imu&)           -> sensor_msgs/Imu
-    //   on_cam1(const Image&)         -> sensor_msgs/Image
-    //   on_leica(const PointStamped&) -> geometry_msgs/PointStamped
+    //   callback_imu0(const Imu&)           -> sensor_msgs/Imu
+    //   callback_cam1(const Image&)         -> sensor_msgs/Image
+    //   callback_leica(const PointStamped&) -> geometry_msgs/PointStamped
     // subscribe 内部自动把 net_message 解码为对应结构后才调用上层回调函数。
     // 之后用 is_active() / wait() 查询状态或等待接收结束。
     template <typename MSG>

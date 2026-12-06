@@ -1,8 +1,9 @@
 // bag_reader (发布端) - 解析 bag 文件并通过 TCP 流式发布数据。
 //
 // 职责：解析 bag 文件（文件头 / chunk / 连接索引 / 消息索引），
-// 监听 TCP 端口并等待订阅端连接；客户端声明要订阅的 topic 后，
-// 发布端按时间线（实时节流）将每条消息以原始字节帧发送给客户端。
+// 监听 TCP 端口；play 子命令立即开始按时间线（实时节流）把每条消息
+// 以原始字节帧发给已连接的订阅端。不等待订阅端连入——订阅端可随时
+// 连接（播放过程中连入的连接只接收其连入之后的后续消息）。
 // 本程序不负责反序列化（那是 bag_subscriber 订阅端的工作），
 // 仅打印每条消息的元信息（时间戳 / topic / 类型 / 字节数）。
 //
@@ -141,22 +142,22 @@ int main(int argc, char** argv)
         return EXIT_FAILURE;
     }
     printf("listening     : tcp://0.0.0.0:%u\n", (unsigned)pub.port());
-    printf("waiting for a subscriber to connect...\n");
-    fflush(stdout);
 
-    // 接受所有订阅端连接（每个 topic 一个 Subscriber / 一条连接）
-    if (pub.accept_clients() < 0) {
+    // 接受订阅端连接但不阻塞等待：立即返回（若已有订阅端等在连接队列中则马上
+    // 握手）。随后 play() 立即开始处理数据并推进进度；播放期间新连入的订阅端
+    // 会被持续接受（见 Publisher::play），自其连入时刻起开始发布后续消息。
+    if (pub.accept_clients(0, 0) < 0) {
         fprintf(stderr, "error: failed to accept subscribers\n");
         return EXIT_FAILURE;
     }
-    printf("subscribers   : %d connected\n\n", pub.client_count());
+    printf("subscribers   : %d connected (may connect any time)\n\n", pub.client_count());
     fflush(stdout);
 
-    printf("\n== playback ==\n");
+    printf("== playback ==\n");
     if (opts.no_wait)
         printf("(no real-time pacing -- --no-wait set)\n");
 
-    // ---- 发布端启动：按时间线把消息流式发给订阅端 ----
+    // ---- 立即开始处理数据（不等待订阅端）；检测到订阅端连接后向其发布 ----
     const long delivered = pub.play();
 
     // ---- 回放结束 ----
