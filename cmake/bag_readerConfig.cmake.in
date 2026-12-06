@@ -1,0 +1,19 @@
+@PACKAGE_INIT@
+
+# bag_reader 包配置：供外部工程通过 find_package(bag_reader) 导入。
+# find_package 成功后得到目标：
+#   bag_reader::bag_player  完整功能（含 OpenCV core/imgproc 依赖）
+#   bag_reader::bag_rdr     仅 bag 解析（lz4 + bz2）
+
+include(CMakeFindDependencyMacro)
+
+# bag_rdr 静态库依赖：lz4（pkg-config）与 bz2（系统库）
+find_dependency(PkgConfig)
+pkg_check_modules(LZ4 REQUIRED IMPORTED_TARGET liblz4)
+
+# bag_player 接口库依赖：OpenCV core/imgproc（player.hpp 的 to_cv_mat 使用）
+find_dependency(OpenCV COMPONENTS core imgproc)
+
+include("${CMAKE_CURRENT_LIST_DIR}/bag_readerTargets.cmake")
+
+check_required_components(bag_reader)
