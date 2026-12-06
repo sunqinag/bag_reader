@@ -1184,6 +1184,7 @@ public:
         double rate = 1.0;          // playback speed multiplier
         double start_offset = 0.0;  // seconds to skip from the start
         bool no_wait = false;       // disable real-time pacing
+        bool loop = false;          // loop playback: restart from the beginning when done
         std::vector<std::string> topics;  // optional publish-side filter
     };
 
@@ -1432,146 +1433,168 @@ public:
     // 按时间线播放 bag 并向已连接客户端流式推送消息帧，结束后发送 END 帧。
     // 启动即进入数据处理并推进进度（不等待订阅端）；新连入的订阅端被随时接受，
     // 只接收其连入之后的后续消息（实时流式语义）。返回实际推送的消息条数。
+    // loop 模式下播完后保持连接从头循环，直到进程被 Ctrl-C 终止。默认返回的是
+    // 单轮推送条数；loop 模式直到结束后才会返回累计值。
     long play()
     {
-        bag_rdr::view view = bag_.get_view();
+        // 话题过滤每轮通用；起点时间（start_offset）按轮应用。
+        bag_rdr::view base_view = bag_.get_view();
         if (!opts_.topics.empty())
-            view.set_topics(opts_.topics);
-        if (opts_.start_offset > 0.0) {
-            double start = start_time() + opts_.start_offset;
-            view.with_start_time(common::timestamp{start});
-        }
+            base_view.set_topics(opts_.topics);
 
-        const double play_start = (opts_.start_offset > 0.0)
-            ? start_time() + opts_.start_offset : start_time();
-        const auto wall_start = std::chrono::steady_clock::now();
+        long sent_total = 0;      // 累计所有轮次实际推送的消息条数
+        unsigned loop_i = 0;      // 当前轮次编号（从 0 起；仅 loop 模式自增）
 
-        // ---- 处理/播放进度基准：总时间跨度 / 结束时间 / 总消息数 ----
-        const long total = (long)total_messages();
-        const double total_span = std::max(end_time() - play_start, 1e-9);
-        const double end_t = end_time();
+        for (;;) {
+            // 每轮重新生成视图并重设节流基准墙钟，保证时间线每次都从头对齐
+            bag_rdr::view view = base_view;
+            if (opts_.start_offset > 0.0) {
+                double start = start_time() + opts_.start_offset;
+                view.with_start_time(common::timestamp{start});
+            }
 
-        // ---- 启动状态提示：不等待订阅端，立即进入数据处理进度 ----
-        int live0 = 0;
-        for (auto& c : clients_)
-            if (c.fd >= 0)
-                ++live0;
-        const char* realtime_note = opts_.no_wait
-            ? " (no-wait: no real-time pacing)" : "";
-        printf(">> play     : t=[%.3f, %.3f] s, %ld msgs%s\n",
-               play_start, end_t, total, realtime_note);
-        if (live0 > 0)
-            printf(">> streaming: %d subscriber(s) connected - publishing to them now\n", live0);
-        else
-            printf(">> scanning : no subscriber yet - processing data; will publish once a subscriber connects\n");
-        fflush(stdout);
+            const double play_start = (opts_.start_offset > 0.0)
+                ? start_time() + opts_.start_offset : start_time();
+            const auto wall_start = std::chrono::steady_clock::now();
 
-        long sent = 0;          // 已实际发布（推送给订阅端）的消息条数
-        long processed = 0;     // 已处理（数据进度）的消息条数
-        auto last_accept_check = std::chrono::steady_clock::now();
-        auto last_progress = std::chrono::steady_clock::now();
+            // ---- 处理/播放进度基准：总时间跨度 / 结束时间 / 总消息数 ----
+            const long total = (long)total_messages();
+            const double total_span = std::max(end_time() - play_start, 1e-9);
+            const double end_t = end_time();
 
-        for (const auto& msg : view) {
-            // 接受新连入的订阅端并立即下发连接表；只有真实订阅者（非枚举用
-            // 空订阅的临时连接）才打印发布提示。
-            auto accept_any = [&]() {
-                if (accept_one_within(0)) {
-                    send_connection_table_to(clients_.back());
-                    if (!clients_.back().subscribed.empty()) {
-                        printf("\n>> subscriber connected: publishing subsequent messages from t=%.3f s\n",
-                               msg.stamp.to_double());
-                        fflush(stdout);
+            // ---- 启动状态提示：不等待订阅端，立即进入数据处理进度 ----
+            int live0 = 0;
+            for (auto& c : clients_)
+                if (c.fd >= 0)
+                    ++live0;
+            const char* realtime_note = opts_.no_wait
+                ? " (no-wait: no real-time pacing)" : "";
+            printf(">> play     : t=[%.3f, %.3f] s, %ld msgs%s%s\n",
+                   play_start, end_t, total, realtime_note,
+                   loop_i > 0 ? " (looping)" : "");
+            if (live0 > 0)
+                printf(">> streaming: %d subscriber(s) connected - publishing to them now\n", live0);
+            else
+                printf(">> scanning : no subscriber yet - processing data; will publish once a subscriber connects\n");
+            fflush(stdout);
+
+            long sent = 0;          // 本轮已实际发布（推送给订阅端）的消息条数
+            long processed = 0;     // 本轮已处理（数据进度）的消息条数
+            auto last_accept_check = std::chrono::steady_clock::now();
+            auto last_progress = std::chrono::steady_clock::now();
+
+            for (const auto& msg : view) {
+                // 接受新连入的订阅端并立即下发连接表；只有真实订阅者（非枚举用
+                // 空订阅的临时连接）才打印发布提示。
+                auto accept_any = [&]() {
+                    if (accept_one_within(0)) {
+                        send_connection_table_to(clients_.back());
+                        if (!clients_.back().subscribed.empty()) {
+                            printf("\n>> subscriber connected: publishing subsequent messages from t=%.3f s\n",
+                                   msg.stamp.to_double());
+                            fflush(stdout);
+                        }
+                    }
+                };
+
+                if (!opts_.no_wait) {
+                    double target = (msg.stamp.to_double() - play_start) / opts_.rate;
+                    // 实时节流切小片：长等待期间穿插接受新订阅端连接
+                    // （GUI 的 Add 对话框枚举话题时以空订阅临时连入，稍后即断开）。
+                    while (true) {
+                        const double wall_now = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - wall_start).count();
+                        const double remain = target - wall_now;
+                        if (remain <= 0.0)
+                            break;
+                        std::this_thread::sleep_for(std::chrono::duration<double>(
+                            std::min(remain, 0.010)));
+                        accept_any();
                     }
                 }
-            };
-
-            if (!opts_.no_wait) {
-                double target = (msg.stamp.to_double() - play_start) / opts_.rate;
-                // 实时节流切小片：长等待期间穿插接受新订阅端连接
-                // （GUI 的 Add 对话框枚举话题时以空订阅临时连入，稍后即断开）。
-                while (true) {
-                    const double wall_now = std::chrono::duration<double>(
-                        std::chrono::steady_clock::now() - wall_start).count();
-                    const double remain = target - wall_now;
-                    if (remain <= 0.0)
-                        break;
-                    std::this_thread::sleep_for(std::chrono::duration<double>(
-                        std::min(remain, 0.010)));
+                // 每条消息之间限频探测一次新连接（实时追帧/no_wait 消息极密时，
+                // 上面的睡眠分片几乎不执行，这里保证仍能及时响应新连接）。
+                const auto now = std::chrono::steady_clock::now();
+                if (std::chrono::duration<double>(now - last_accept_check).count() >= 0.02) {
                     accept_any();
+                    last_accept_check = now;
+                }
+
+                const std::string t = msg.topic().to_string();
+
+                // 构造一次消息载荷，广播给订阅了该 topic 的所有客户端
+                std::string payload;
+                put_u64(payload, msg.stamp.secs);
+                put_u64(payload, msg.stamp.nsecs);
+                put_str(payload, t);
+                std::string d(msg.message_data_block.data(), msg.message_data_block.size());
+                put_str(payload, d);
+
+                bool any_sent = false;
+                for (size_t i = 0; i < clients_.size(); ++i) {
+                    auto& c = clients_[i];
+                    if (c.fd < 0)
+                        continue;
+                    // 客户端未订阅本 topic 则跳过（空订阅 = 全部）
+                    if (!c.subscribed.empty() &&
+                        std::find(c.subscribed.begin(), c.subscribed.end(), t) == c.subscribed.end())
+                        continue;
+                    if (write_frame(c.fd, FRAME_MESSAGE, payload)) {
+                        any_sent = true;
+                    } else {
+                        ::close(c.fd);
+                        c.fd = -1;   // 客户端断开：标记并从后续广播中略过
+                    }
+                }
+                if (any_sent)
+                    ++sent;
+                ++processed;
+
+                // ---- 数据进度：无论有无订阅端都在推进，限频 ~10Hz 覆盖同一行 ----
+                const auto now2 = std::chrono::steady_clock::now();
+                if (std::chrono::duration<double>(now2 - last_progress).count() >= 0.10) {
+                    int live = 0;
+                    for (const auto& c : clients_)
+                        if (c.fd >= 0)
+                            ++live;
+                    const double pct = std::min(
+                        (msg.stamp.to_double() - play_start) / total_span * 100.0, 100.0);
+                    printf("\rt=%.3f / %.3f s  %6.2f%%  %ld / %ld msgs  delivered %ld  conn %d  ",
+                           msg.stamp.to_double(), end_t, pct, processed, total, sent, live);
+                    fflush(stdout);
+                    last_progress = now2;
                 }
             }
-            // 每条消息之间限频探测一次新连接（实时追帧/no_wait 消息极密时，
-            // 上面的睡眠分片几乎不执行，这里保证仍能及时响应新连接）。
-            const auto now = std::chrono::steady_clock::now();
-            if (std::chrono::duration<double>(now - last_accept_check).count() >= 0.02) {
-                accept_any();
-                last_accept_check = now;
-            }
 
-            const std::string t = msg.topic().to_string();
+            // 结束：补最终状态并换行，避免与后续输出粘连
+            int live_end = 0;
+            for (const auto& c : clients_)
+                if (c.fd >= 0)
+                    ++live_end;
+            printf("\rt=%.3f / %.3f s  100.00%%  %ld / %ld msgs  delivered %ld  conn %d\n",
+                   end_t, end_t, total, total, sent, live_end);
+            fflush(stdout);
 
-            // 构造一次消息载荷，广播给订阅了该 topic 的所有客户端
-            std::string payload;
-            put_u64(payload, msg.stamp.secs);
-            put_u64(payload, msg.stamp.nsecs);
-            put_str(payload, t);
-            std::string d(msg.message_data_block.data(), msg.message_data_block.size());
-            put_str(payload, d);
-
-            bool any_sent = false;
-            for (size_t i = 0; i < clients_.size(); ++i) {
-                auto& c = clients_[i];
-                if (c.fd < 0)
-                    continue;
-                // 客户端未订阅本 topic 则跳过（空订阅 = 全部）
-                if (!c.subscribed.empty() &&
-                    std::find(c.subscribed.begin(), c.subscribed.end(), t) == c.subscribed.end())
-                    continue;
-                if (write_frame(c.fd, FRAME_MESSAGE, payload)) {
-                    any_sent = true;
-                } else {
-                    ::close(c.fd);
-                    c.fd = -1;   // 客户端断开：标记并从后续广播中略过
+            if (!opts_.loop) {
+                for (auto& c : clients_) {
+                    if (c.fd >= 0) {
+                        write_frame(c.fd, FRAME_END, std::string());
+                        ::close(c.fd);
+                        c.fd = -1;
+                    }
                 }
+                clients_.clear();
+                return sent;
             }
-            if (any_sent)
-                ++sent;
-            ++processed;
 
-            // ---- 数据进度：无论有无订阅端都在推进，限频 ~10Hz 覆盖同一行 ----
-            const auto now2 = std::chrono::steady_clock::now();
-            if (std::chrono::duration<double>(now2 - last_progress).count() >= 0.10) {
-                int live = 0;
-                for (const auto& c : clients_)
-                    if (c.fd >= 0)
-                        ++live;
-                const double pct = std::min(
-                    (msg.stamp.to_double() - play_start) / total_span * 100.0, 100.0);
-                printf("\rt=%.3f / %.3f s  %6.2f%%  %ld / %ld msgs  delivered %ld  conn %d  ",
-                       msg.stamp.to_double(), end_t, pct, processed, total, sent, live);
-                fflush(stdout);
-                last_progress = now2;
-            }
+            // 循环模式：保持已连接订阅端不断开，从头开始下一轮
+            sent_total += sent;
+            ++loop_i;
+            printf("\n== loop %u: restarting playback from t=%.3f s ==\n\n",
+                   loop_i, play_start);
+            fflush(stdout);
         }
-
-        // 结束：补最终状态并换行，避免与后续输出粘连
-        int live_end = 0;
-        for (const auto& c : clients_)
-            if (c.fd >= 0)
-                ++live_end;
-        printf("\rt=%.3f / %.3f s  100.00%%  %ld / %ld msgs  delivered %ld  conn %d\n",
-               end_t, end_t, total, total, sent, live_end);
-        fflush(stdout);
-
-        for (auto& c : clients_) {
-            if (c.fd >= 0) {
-                write_frame(c.fd, FRAME_END, std::string());
-                ::close(c.fd);
-                c.fd = -1;
-            }
-        }
-        clients_.clear();
-        return sent;
+        return sent_total;
     }
 
     void close_listener()

@@ -18,6 +18,7 @@
 //   rate <x>      播放倍速（默认 1.0）
 //   start <sec>   跳过开头多少秒再播放
 //   no-wait       尽可能快地迭代，不等待真实时间
+//   loop          播完后从头循环播放（Ctrl-C 结束）
 //   topic <name>  只发布指定话题（可多次指定；如 sensor_msgs/PointCloud2 话题）
 //
 // 端口号由发布端自动选择（从 11411 开始寻找空闲端口），无需人为指定。
@@ -48,6 +49,7 @@ static void print_usage(const char* prog)
             "  rate <x>       playback speed multiplier (default 1.0, e.g. 2 = 2x speed)\n"
             "  start <sec>    skip this many seconds into the bag before playing\n"
             "  no-wait        iterate as fast as possible (no real-time pacing)\n"
+            "  loop           loop playback: restart from the beginning when done\n"
             "  topic <name>   play only this topic (repeatable; e.g. a PointCloud2 topic)\n",
             prog, prog, prog);
 }
@@ -75,6 +77,8 @@ int main(int argc, char** argv)
             opts.topics.push_back(argv[++i]); // 只发布该话题，可重复出现
         } else if (a == "no-wait") {
             opts.no_wait = true;
+        } else if (a == "loop") {
+            opts.loop = true;
         } else if (a == "help") {
             print_usage(argv[0]);
             return EXIT_SUCCESS;
