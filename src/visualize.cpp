@@ -459,10 +459,10 @@ static std::atomic<Visualize*> g_vis{nullptr};
 class TopicPickerDialog : public QDialog
 {
 public:
-    // subscribed：当前已在订阅列表中的话题（置灰不可重复添加）。
-    TopicPickerDialog(const std::vector<std::pair<std::string, std::string>>& topics,
-                      const std::set<std::string>& subscribed,
-                      QWidget* parent = nullptr)
+    // 打开时扫描未必有结果：列表先空白并提示 Scanning…，后台扫描线程
+    // 完成后再由主线程回调 set_topics 一次性填充（无话题也不关闭窗口，
+    // 只是列表为空）。subscribed：已在订阅列表中的话题置灰不可重复添加。
+    explicit TopicPickerDialog(QWidget* parent = nullptr)
         : QDialog(parent)
     {
         setWindowTitle(QStringLiteral("Add Topic"));
@@ -470,35 +470,24 @@ public:
 
         QVBoxLayout* lay = new QVBoxLayout(this);
 
-        QTreeWidget* tree = new QTreeWidget(this);
-        tree->setColumnCount(2);
-        tree->setHeaderLabels({QStringLiteral("Topic"), QStringLiteral("Datatype")});
-        tree->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-        tree->header()->setSectionResizeMode(1, QHeaderView::Stretch);
-        tree->setRootIsDecorated(false);
-        tree->setAlternatingRowColors(true);
-        for (const auto& kv : topics) {
-            QTreeWidgetItem* it = new QTreeWidgetItem(tree);
-            it->setText(0, QString::fromStdString(kv.first));
-            it->setText(1, QString::fromStdString(kv.second));
-            if (subscribed.count(kv.first)) {   // 已订阅：置灰不可重复添加
-                it->setDisabled(true);
-                it->setForeground(0, QColor(Qt::gray));
-                it->setForeground(1, QColor(Qt::gray));
-            }
-        }
-        lay->addWidget(tree, 1);
+        tree_ = new QTreeWidget(this);
+        tree_->setColumnCount(2);
+        tree_->setHeaderLabels({QStringLiteral("Topic"), QStringLiteral("Datatype")});
+        tree_->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        tree_->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+        tree_->setRootIsDecorated(false);
+        tree_->setAlternatingRowColors(true);
+        lay->addWidget(tree_, 1);
 
-        QLabel* hint = new QLabel(
-            QStringLiteral("Double-click a topic to add it to the list."), this);
-        hint->setAlignment(Qt::AlignCenter);
-        lay->addWidget(hint);
+        hint_ = new QLabel(QStringLiteral("Scanning topics…"), this);
+        hint_->setAlignment(Qt::AlignCenter);
+        lay->addWidget(hint_);
 
         QPushButton* close_btn = new QPushButton(QStringLiteral("Close"), this);
         lay->addWidget(close_btn, 0, Qt::AlignRight);
         connect(close_btn, &QPushButton::clicked, this, &QDialog::accept);
 
-        connect(tree, &QTreeWidget::itemDoubleClicked, this,
+        connect(tree_, &QTreeWidget::itemDoubleClicked, this,
                 [this](QTreeWidgetItem* item, int) {
                     if (!item || item->isDisabled())
                         return;   // 已订阅的话题：置灰不可再加
@@ -508,6 +497,32 @@ public:
                     accept();
                 });
     }
+
+    // 主线程回调：扫描结果就绪后清空并按结果重建列表（结果为空则提示）。
+    void set_topics(const std::vector<std::pair<std::string, std::string>>& topics,
+                    const std::set<std::string>& subscribed)
+    {
+        tree_->clear();
+        for (const auto& kv : topics) {
+            QTreeWidgetItem* it = new QTreeWidgetItem(tree_);
+            it->setText(0, QString::fromStdString(kv.first));
+            it->setText(1, QString::fromStdString(kv.second));
+            if (subscribed.count(kv.first)) {   // 已订阅：置灰不可重复添加
+                it->setDisabled(true);
+                it->setForeground(0, QColor(Qt::gray));
+                it->setForeground(1, QColor(Qt::gray));
+            }
+        }
+        if (topics.empty())
+            hint_->setText(QStringLiteral("no topics available (publisher offline?)"));
+        else
+            hint_->setText(
+                QStringLiteral("Double-click a topic to add it to the list."));
+    }
+
+private:
+    QTreeWidget* tree_ = nullptr;
+    QLabel* hint_ = nullptr;
 };
 
 // ==========================================================================
@@ -948,42 +963,35 @@ void Visualize::build_ui()
 // ==========================================================================
 void Visualize::show_topic_picker()
 {
-    add_btn_->setEnabled(false);
-    add_btn_->setText(QStringLiteral("Scanning…"));
+    // 点击即弹出（空白）话题窗口，扫描结果到达后异步填充；
+    // 不再做"Scanning…/复原"的按钮反馈；无话题时窗口照常打开，
+    // 仅列表为空并显示提示。
+    auto dlg = std::make_shared<TopicPickerDialog>(this);
 
-    std::thread([]() {
+    std::thread([dlg]() {
         std::vector<std::pair<std::string, std::string>> topics;
         const bool ok = bag_player::Subscriber::list_all_topics(topics, 2.0);
-        QMetaObject::invokeMethod(qApp, [ok, topics = std::move(topics)]() {
+        QMetaObject::invokeMethod(qApp, [dlg, ok, topics = std::move(topics)]() mutable {
+            if (!ok)
+                topics.clear();   // 扫描失败与空结果统一按"暂无话题"展示
             Visualize* v = g_vis.load(std::memory_order_relaxed);
-            if (!v)
-                return;   // 窗口已关闭
-            v->add_btn_->setEnabled(true);
-            v->add_btn_->setText(QStringLiteral("Add"));
-            if (!ok || topics.empty()) {
-                v->notify(QStringLiteral("no topics available (publisher offline?)"));
-                return;
-            }
-            {
+            std::set<std::string> taken;
+            if (v) {
                 // 保存扫描结果：供各 Display 行的"同类型切换"下拉框使用
                 std::lock_guard<std::mutex> lk(v->mtx_);
                 v->available_topics_.clear();
                 for (const auto& kv : topics)
                     v->available_topics_[kv.first] = kv.second;
-            }
-            v->refresh_combos();   // 同步更新各行的下拉列表
-
-            // 已订阅的话题在弹窗中置灰，避免重复添加
-            std::set<std::string> taken;
-            {
-                std::lock_guard<std::mutex> lk(v->mtx_);
                 for (const auto& kv : v->rows_)
                     taken.insert(kv.first);
             }
-            TopicPickerDialog dlg(topics, taken, v);
-            dlg.exec();
+            dlg->set_topics(topics, taken);   // 主线程：填充列表（可能为空）
+            if (v)
+                v->refresh_combos();   // 同步更新各行的下拉列表
         }, Qt::QueuedConnection);
     }).detach();
+
+    dlg->exec();   // 模态窗口；exec 的嵌套事件循环会处理上面的入队回调
 }
 
 // ==========================================================================
