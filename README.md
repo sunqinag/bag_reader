@@ -4,6 +4,7 @@
 
 - **bag_reader(发布端)**: 解析 `.bag` 文件(文件头 / chunk / 连接索引 / 消息索引),通过 TCP 将消息流式发布给订阅端。
 - **bag_subscriber(订阅端)**: 通过 TCP 订阅发布端数据,自动反序列化;图像消息用 OpenCV 窗口显示,点云消息(PointCloud2)转为 PCL 点云后用 `PCLVisualizer` 实时渲染。
+- **rviz(可视化窗口,可选)**: 基于 Qt Widgets 的 rviz 风格可视化窗口。左侧为仿 Display 的可折叠订阅列表,右侧为 3D 点云视图(`QVTKOpenGLNativeWidget` 内嵌 VTK,与 rviz 同技术栈);`sensor_msgs/Image` 图像以可浮动/可停靠的面板呈现。需要 Qt6 时才会构建。
 
 核心功能以 `player.hpp`(header-only) + 底层 `bag_rdr`(静态库)的形式对外暴露,
 支持安装到本地后由其他 CMake 工程通过 `find_package(bag_reader)` 导入复用。
@@ -16,10 +17,12 @@
 ├── cmake/
 │   └── bag_readerConfig.cmake.in   # find_package 入口模板(转发 OpenCV/lz4 依赖)
 ├── include/
-│   └── player.hpp                  # 公共 API:Publisher / Subscriber / to_cv_mat / to_pcl_cloud
+│   ├── player.hpp                  # 公共 API:Publisher / Subscriber / to_cv_mat / to_pcl_cloud
+│   └── visualize.h                 # rviz 可视化窗口类的接口声明(Qt)
 ├── src/
 │   ├── publish.cpp                 # 可执行程序 bag_reader(发布端)
-│   └── subscribe.cpp               # 可执行程序 bag_subscriber(订阅端)
+│   ├── subscribe.cpp               # 可执行程序 bag_subscriber(订阅端)
+│   └── visualize.cpp               # 可执行程序 rviz(仿 rviz 可视化窗口,需 Qt6)
 ├── third_party/
 │   └── bag_rdr/                    # ROS1 bag 解析核心(静态库 bag_rdr)
 └── tools/
@@ -36,6 +39,8 @@
 | lz4 | bag 数据解压 | `brew install lz4` |
 | bz2 | bag 数据解压 | 系统自带 |
 | PCL(common,visualization,可选) | 点云转换 `to_pcl_cloud()` 与 PCL 查看器 | `brew install pcl` |
+| Qt6(Widgets,OpenGLWidgets,可选) | rviz 可视化窗口的 GUI | `brew install qt` |
+| VTK(GUISupportQt,可选) | rviz 右半 3D 视图(内嵌 VTK 渲染器) | `brew install vtk` |
 
 PCL 为**可选依赖**：CMake 会探测 `find_package(PCL)`。
 
@@ -43,19 +48,32 @@ PCL 为**可选依赖**：CMake 会探测 `find_package(PCL)`。
 - 同时找到 `common + visualization` → 额外启用订阅端点云查看器（宏 `BAG_PLAYER_HAVE_PCL_VIZ`）；
 - 找不到 PCL → 点云转换与查看器均禁用，不影响其余功能。
 
+Qt6 为**可选依赖**：CMake 探测 `find_package(Qt6 COMPONENTS Widgets OpenGLWidgets)`。
+
+- 找到 Qt6 → 额外生成 `rviz` 可视化程序（仿 rviz 布局）；
+- 未找到 Qt6 → 跳过 `rviz` 目标，不影响 bag_reader / bag_subscriber。
+
+VTK 为**可选依赖**（仅 rviz 使用）：需同时具备 Qt6，且安装 VTK 的 GUISupportQt 组件。
+
+- 找到 VTK → 定义宏 `BAG_PLAYER_HAVE_VTK_VIZ`，rviz 右侧启用内嵌 VTK 的 3D 点云视图；
+- 未找到 VTK → rviz 仍可构建，3D 区域退化为占位面板（界面框架与图像显示不受影响）。
+
 ## 编译与安装
 
 ```bash
 cd bag_reader
 
-# 1. 配置(自动发现 OpenCV / lz4 / PCL)
-cmake -S . -B build
+# 1. 打开构建目录(不存在则先创建)
+mkdir -p build && cd build
 
-# 2. 编译
-cmake --build build -j
+# 2. 配置(自动发现 OpenCV / lz4 / PCL)
+cmake ..
 
-# 3. 安装到本地
-cmake --install build
+# 3. 编译
+cmake --build . -j
+
+# 4. 安装到本地
+cmake --install .
 ```
 
 默认安装到 `$HOME/.local`(无需 sudo),生成:
@@ -64,7 +82,8 @@ cmake --install build
 ~/.local/
 ├── bin/
 │   ├── bag_reader                  # 发布端可执行文件
-│   └── bag_subscriber              # 订阅端可执行文件
+│   ├── bag_subscriber              # 订阅端可执行文件
+│   └── rviz                        # rviz 风格可视化窗口(找到 Qt6 时安装)
 ├── include/
 │   ├── player.hpp
 │   ├── bag_rdr.hpp
@@ -77,8 +96,9 @@ cmake --install build
 如需装到其他位置:
 
 ```bash
-cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/your/prefix
-cmake --install build               # 等价于 cmake --install build --prefix /your/prefix
+cd build
+cmake .. -DCMAKE_INSTALL_PREFIX=/your/prefix   # 重新配置,改变安装前缀
+cmake --install .
 ```
 
 ## 播放 bag 包
@@ -142,6 +162,35 @@ waiting for a subscriber to connect...
 | 订阅端先启动 | 每 500ms 重扫端口范围,找不到发布端就一直等待(提示限频 2s) |
 
 因此 `bag_reader` 与 `bag_subscriber` 谁先启动都可以,另一方随后启动即自动互相连接。
+
+## 可视化窗口 rviz(需 Qt6 构建)
+
+独立的 rviz 风格可视化窗口,需与发布端配合使用(同一台机器上的自动端口扫描),不需要提前指定话题类型 —— 消息类型在数据到达时自动识别。需先在发布端 `bag_reader play` 播放 bag,再启动本窗口（见上方"双向等待"）。
+
+```bash
+# 方式一:不带参数启动,启动后用界面上的 Add 按钮选择发布端当前的话题
+rviz
+# 方式二:命令行直接指定要订阅的话题(无前缀单词,类型运行时自动识别)
+rviz /imu0 /cam1/image_raw /velodyne_points
+```
+
+界面布局(仿 ROS1 rviz):
+
+| 区域 | 说明 |
+| --- | --- |
+| 左侧 Displays 面板 | 每条订阅为一个可折叠的 Display 行,含 **Name / datatype / Count / Info** 四列;Name 可双击重命名;展开后出现话题下拉栏,可切换到同类型的其他话题 |
+| Add / Remove / Reset | Add 弹出当前发布端的全部话题(双击加入);Remove 移除选中订阅;Reset 一键清除所有订阅的统计信息与图像显示(变黑图),仅保留订阅配置 |
+| 图像面板 | 订阅 `sensor_msgs/Image` 话题后,自动在左侧 Displays 面板下方(左下角)创建图像窗口;多个图像默认垂直分栏并列、可调整占比;每个窗口左上角"✕"关闭即移除对应订阅;标题栏可拖动到上/下/左/右嵌入或脱出为独立浮动窗口 |
+| 右侧 3D 视图 | `QVTKOpenGLNativeWidget` 内嵌 VTK 渲染器,实时渲染 `sensor_msgs/PointCloud2` 点云(暖色调点 + 坐标轴);未启用 VTK 时该区域为占位面板 |
+
+点云渲染行为:
+
+- 按 PointField 布局逐点解析 x / y / z(**NaN / Inf 无效点自动过滤**),点大小 2px;
+- 首帧有效点云到达后自动 `ResetCamera` 对准数据包围盒,并放宽近/远裁剪面;
+- 与发布端配合工作时,窗口底部状态条会反馈连接 / 扫描 / 计数等信息。
+
+> 依赖:Qt6(Widgets / OpenGLWidgets)。3D 点云视图需额外安装带 GUISupportQt 组件的 VTK;
+> 未找到 VTK 时 rviz 仍可正常使用(仅 3D 区域为占位面板,信息列表与图像显示不受影响)。
 
 ## 订阅 topic
 
@@ -282,7 +331,7 @@ target_link_libraries(my_app PRIVATE bag_reader::bag_player)
 ## 常见问题
 
 - **找不到 `bag_reader`**:`Could not find bag_reader` → 检查 `CMAKE_PREFIX_PATH` 是否指向安装目录。
-- **版本更新**:在 bag_reader 工程目录重新 `cmake --install build` 即可覆盖旧文件。
+- **版本更新**:在 bag_reader 工程目录 `cd build && cmake --install .` 即可覆盖旧文件。
 - **链接 HighGUI 报错**:见上文"完整示例"的注意项,显式链接 `opencv_highgui`。
 - **点云窗口黑屏 / 看不到点**:先看订阅端终端 `points=N` 打印——
   - `points=0`:解析失败,检查该点云是否有 x/y/z 字段;

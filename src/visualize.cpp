@@ -34,10 +34,15 @@
 #include <QColor>
 #include <QComboBox>
 #include <QDialog>
+#include <QDockWidget>
+#include <QEvent>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QImage>
 #include <QLabel>
+#include <QMainWindow>
 #include <QMetaObject>
+#include <QPixmap>
 #include <QPushButton>
 #include <QSizePolicy>
 #include <QSplitter>
@@ -246,6 +251,30 @@ public:
 // 也能直接使用 std::function 捕获式回调（绕开 subscribe 模板对
 // 无捕获函数指针的限制），无需 RTTI 或编译期模板分发。
 // ==========================================================================
+// 像素解码：to_cv_mat 统一输出 BGR/BGRA/灰度布局，这里再规一化为 RGBA8
+// 缓冲交给 on_image_frame（后台线程）缓存，主线程 flush 才转 QImage。
+// 空 Mat / 不支持的通道数（如 yuv422 2 通道）直接跳过渲染。
+static void push_image_rgba(Visualize* v, const bag_player::Image& m)
+{
+    cv::Mat frame = bag_player::to_cv_mat(m);
+    if (frame.empty())
+        return;
+    cv::Mat conv;
+    switch (frame.channels()) {
+        case 1:  cv::cvtColor(frame, conv, cv::COLOR_GRAY2RGBA); break;
+        case 3:  cv::cvtColor(frame, conv, cv::COLOR_BGR2RGBA); break;
+        case 4:  cv::cvtColor(frame, conv, cv::COLOR_BGRA2RGBA); break;
+        default: return;
+    }
+    if (!conv.isContinuous())
+        conv = conv.clone();
+    std::vector<char> bytes((const char*)conv.data,
+                            (const char*)conv.data +
+                                (size_t)conv.total() * (size_t)conv.channels());
+    v->on_image_frame(QString::fromStdString(m.topic),
+                      conv.cols, conv.rows, std::move(bytes));
+}
+
 static void dispatch_raw(Visualize* v,
                          bag_player::Subscriber& sub,
                          const bag_player::net_message& raw)
@@ -254,10 +283,12 @@ static void dispatch_raw(Visualize* v,
 
     if (raw.data_type == "sensor_msgs/Image") {
         bag_player::Image m;
-        if (sub.decode(raw, m))
+        if (sub.decode(raw, m)) {
             v->on_image(QString::fromStdString(m.topic),
                         (int)m.width, (int)m.height,
                         QString::fromStdString(m.encoding));
+            push_image_rgba(v, m);
+        }
     } else if (raw.data_type == "geometry_msgs/PointStamped") {
         bag_player::PointStamped m;
         if (sub.decode(raw, m))
@@ -285,9 +316,9 @@ static void dispatch_raw(Visualize* v,
 }
 
 // ==========================================================================
-// Visualize —— 双栏主窗口（QFrame 布局）
+// Visualize —— 仿 rviz 主窗口（本类自身即顶层 QMainWindow，见头文件说明）
 // ==========================================================================
-Visualize::Visualize(QWidget* parent) : QFrame(parent)
+Visualize::Visualize(QWidget* parent) : QMainWindow(parent)
 {
     build_ui();
 }
@@ -296,11 +327,9 @@ Visualize::~Visualize() = default;
 
 void Visualize::build_ui()
 {
-    // 仿 rviz：整体用横向 QSplitter 分为左右两部分
-    QSplitter* splitter = new QSplitter(Qt::Horizontal, this);
-
-    // ---- 左半容器：Remove 按钮条（上） + 信息列表（下） ----
-    QWidget* left = new QWidget(splitter);
+    // ---- 左半容器：Remove 按钮条（上） + 信息列表（下）。
+    // 该列表最终以 QDockWidget（Displays 面板）停靠在窗体左侧。 ----
+    QWidget* left = new QWidget(this);
     QVBoxLayout* left_layout = new QVBoxLayout(left);
     left_layout->setContentsMargins(0, 0, 0, 0);
     left_layout->setSpacing(0);
@@ -313,9 +342,12 @@ void Visualize::build_ui()
 
     add_btn_ = new QPushButton(QStringLiteral("Add"), bar);
     remove_btn_ = new QPushButton(QStringLiteral("Remove"), bar);
+    reset_btn_ = new QPushButton(QStringLiteral("Reset"), bar);
+    reset_btn_->setToolTip(QStringLiteral("清除所有订阅的统计与图像显示（变黑图），仅保留订阅配置"));
 
     bar_layout->addWidget(add_btn_, 0);
     bar_layout->addWidget(remove_btn_, 0);
+    bar_layout->addWidget(reset_btn_, 0);
     bar_layout->addStretch(1);
 
     // Add：弹出子窗口展示发布端当前所有 topic，双击即加入订阅列表
@@ -340,6 +372,9 @@ void Visualize::build_ui()
             remove_topic(topic);
     });
 
+    // Reset：清除所有订阅的统计信息与图像显示，仅保留订阅配置
+    connect(reset_btn_, &QPushButton::clicked, this, &Visualize::reset_stats);
+
     // 信息列表：每个订阅 = 一个可折叠 Display 行
     // （Name / datatype / 计数 / 信息；Name 可双击重命名，不影响订阅绑定；
     //   展开后话题下拉框横跨整行，用于切换同类型的话题）
@@ -357,38 +392,61 @@ void Visualize::build_ui()
     tree_->setAlternatingRowColors(true);
     tree_->setMinimumWidth(420);
 
-    left_layout->addWidget(bar);
-    left_layout->addWidget(tree_, 1);
+    // 上部信息列表面板：Add/Remove 工具条 + 订阅树 + 底部状态条
+    QWidget* list_panel = new QWidget(left);
+    QVBoxLayout* list_layout = new QVBoxLayout(list_panel);
+    list_layout->setContentsMargins(0, 0, 0, 0);
+    list_layout->setSpacing(0);
+    list_layout->addWidget(bar);
+    list_layout->addWidget(tree_, 1);
 
     // 底部单行状态条：连接/扫描/错误等状态反馈每次都覆盖显示，
     // 不往主题列表里塞行，保证列表只含真实订阅话题。
-    status_label_ = new QLabel(left);
+    status_label_ = new QLabel(list_panel);
     status_label_->setFrameStyle(QFrame::StyledPanel | QFrame::Sunken);
     status_label_->setWordWrap(true);
     status_label_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     status_label_->setMinimumHeight(30);
     status_label_->setText(QStringLiteral("ready"));
-    left_layout->addWidget(status_label_);
+    list_layout->addWidget(status_label_);
 
-    // ---- 右半：3D 可视化区域 ----
-    view3d_.reset(new ThreeDView(splitter));
+    // 左栏信息列表：以 Displays dock 面板形式停靠在窗体左侧（见下方布局代码）
+    left_layout->addWidget(list_panel);
+
+    // ---- 右侧（中央）：3D 可视化区域 ----
+    view3d_.reset(new ThreeDView(this));
     view3d_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 
-    splitter->addWidget(left);
-    splitter->addWidget(view3d_.get());
-    splitter->setStretchFactor(0, 0);   // 左栏固定
-    splitter->setStretchFactor(1, 1);   // 右栏拉伸
-    splitter->setSizes({460, 900});
-    splitter->setChildrenCollapsible(false);
+    // 本类自身即顶层 QMainWindow（嵌套 QMainWindow 作为子控件会导致中央
+    // 布局失效/界面白板）。布局（仿 rviz Displays 面板）：
+    //   central = 3D 视图；左侧停靠"Displays"信息列表面板；
+    //   图像面板默认叠加停靠在 Displays 下方（左下角，见 ensure_image_view），
+    //   并可随时拖动到上/下/左/右边缘嵌入或脱出为独立浮动窗。
+    setDockNestingEnabled(true);   // 允许面板在边缘再次嵌套停靠
+    setCentralWidget(view3d_.get());
 
-    QVBoxLayout* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(0, 0, 0, 0);
-    layout->addWidget(splitter);
+    // 信息列表包成左侧 Displays dock 面板
+    displays_dock_ = new QDockWidget(QStringLiteral("Displays"), this);
+    displays_dock_->setObjectName(QStringLiteral("displays_dock"));
+    displays_dock_->setWidget(list_panel);
+    displays_dock_->setFeatures(QDockWidget::DockWidgetMovable |
+                                QDockWidget::DockWidgetFloatable);
+    displays_dock_->resize(460, 640);
+    addDockWidget(Qt::LeftDockWidgetArea, displays_dock_);
 
     // 主线程定时泵送：后台线程写入的缓冲在每个 tick 刷到 UI
     QTimer* timer = new QTimer(this);
     connect(timer, &QTimer::timeout, this, [this]() { flush(); });
     timer->start(50);
+
+    // 图像窗口 resize 防抖：拖动停止一段时间后对所有窗口做一次平滑重绘
+    image_smooth_timer_ = new QTimer(this);
+    image_smooth_timer_->setSingleShot(true);
+    image_smooth_timer_->setInterval(250);
+    connect(image_smooth_timer_, &QTimer::timeout, this, [this]() {
+        for (auto& kv : image_views_)
+            paint_image(kv.second, true);
+    });
 }
 
 // ==========================================================================
@@ -465,6 +523,10 @@ void Visualize::add_topic(const QString& topic)
         // 已订阅：弹窗中该行已置灰，正常情况下到不了这里，直接忽略
         return;
     }
+    // 添加弹窗类型已知的 Image 话题：立即创建图像窗口（数据未到达时占位）
+    const auto ait2 = available_topics_.find(t);
+    if (ait2 != available_topics_.end() && ait2->second == "sensor_msgs/Image")
+        ensure_image_view(topic);
     launch_subscribe(topic);
 }
 
@@ -601,9 +663,10 @@ void Visualize::switch_topic(QTreeWidgetItem* item, const QString& new_topic)
         keep->sub.disconnect();
 
     // 2) 数据行换 key；目标话题已存在时删除本行
+    bool drop = false;
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        const bool drop = (rows_.count(new_s) != 0);
+        drop = (rows_.count(new_s) != 0);
         auto it = rows_.find(old_s);
         if (it != rows_.end()) {
             RowInfo r = it->second;
@@ -614,10 +677,12 @@ void Visualize::switch_topic(QTreeWidgetItem* item, const QString& new_topic)
             if (!drop)
                 rows_[new_s] = r;
         }
-        if (drop) {
+        if (drop)
             delete item;   // 旧订阅已释放，行无用途
-            return;
-        }
+    }
+    if (drop) {
+        close_image_view(old_topic);   // 目标话题另有行：本行图像窗口关闭
+        return;
     }
 
     // 3) 更新绑定的订阅话题（显示名称不变），计数/类型复位后后台订阅新话题
@@ -630,6 +695,7 @@ void Visualize::switch_topic(QTreeWidgetItem* item, const QString& new_topic)
         cb->setCurrentText(new_topic);   // 新话题若在同类型列表中已存在则选中它
         cb->blockSignals(false);
     }
+    retarget_image_view(old_topic, new_topic);   // 图像窗口重绑到新话题
     launch_subscribe(new_topic);
 }
 
@@ -698,13 +764,225 @@ void Visualize::remove_topic(const QString& topic)
     if (keep)
         keep->sub.disconnect();
 
-    // 从列表与数据行移除
-    std::lock_guard<std::mutex> lk(mtx_);
-    auto it = rows_.find(t);
-    if (it != rows_.end()) {
-        delete it->second.item;   // 删除 QTreeWidgetItem 即从树中移除
-        rows_.erase(it);
+    // 从列表与数据行移除（Qt 对象删除放到锁外）
+    QTreeWidgetItem* victim = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = rows_.find(t);
+        if (it != rows_.end()) {
+            victim = it->second.item;   // 删除 QTreeWidgetItem 即从树中移除
+            rows_.erase(it);
+        }
+        image_pending_.erase(t);   // 残留帧缓冲一并清掉
     }
+    if (victim)
+        delete victim;
+
+    // 若是图像话题，其图像窗口一并关闭（窗口内嵌 close_image_view，幂等）
+    close_image_view(topic);
+}
+
+// ==========================================================================
+// Reset：清除所有订阅的统计信息与图像显示（图像窗口变为黑图），
+// 仅保留订阅配置——Display 行、话题绑定、下拉框、图像窗口结构都原样保留。
+// 之后新数据到达仍会继续正常计数与显示。
+// ==========================================================================
+void Visualize::reset_stats()
+{
+    // 1) 数据缓冲复位（后台线程同时仍在写，需要加锁），并弃用已缓冲的图像帧
+    std::vector<QTreeWidgetItem*> items;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto& kv : rows_) {
+            kv.second.count = 0;
+            kv.second.last_info.clear();
+            items.push_back(kv.second.item);
+        }
+        for (auto& kv : image_pending_)
+            kv.second.valid = false;   // 已缓冲帧作废，防止下一次 flush 再刷出来
+    }
+    // 2) 信息列表行复位（计数归 0、Info 清空）
+    for (QTreeWidgetItem* it : items)
+        if (it) {
+            it->setText(2, QStringLiteral("0"));
+            it->setText(3, QString());
+        }
+    // 3) 图像窗口清成黑图：只清画面，保留窗口（标题栏/关闭按钮/订阅绑定）
+    for (auto& kv : image_views_) {
+        if (kv.second.image_label) {
+            kv.second.last_frame = QImage();   // 清掉最近帧，防止平滑重绘时复用
+            kv.second.image_label->clear();
+            kv.second.image_label->setText(QStringLiteral("cleared"));
+        }
+    }
+    notify(QStringLiteral("统计信息已清除"));
+}
+
+// ==========================================================================
+// 图像窗口：订阅 sensor_msgs/Image 话题时创建；窗口左上角有关闭按钮，
+// 点击即关闭窗口并移除对应订阅。所有图像 UI 仅主线程访问。
+// ==========================================================================
+void Visualize::on_image_frame(const QString& topic, int width, int height,
+                               std::vector<char> rgba8)
+{
+    std::lock_guard<std::mutex> lk(mtx_);
+    ImageFrame& f = image_pending_[topic.toStdString()];
+    f.width = width;
+    f.height = height;
+    f.rgba = std::move(rgba8);
+    f.valid = true;
+}
+
+void Visualize::ensure_image_view(const QString& topic)
+{
+    const std::string t = topic.toStdString();
+    if (image_views_.count(t))
+        return;
+
+    ImageView v;
+    v.topic = topic;
+
+    // 图像窗口：标题栏（话题名 + 左上角"✕"关闭按钮）+ 帧显示区。
+    // 整个 panel 装入 QDockWidget，可拖动停靠或浮动（仿 rviz）。
+    QWidget* panel = new QWidget;
+    panel->setProperty("image_topic", QVariant(topic));
+    QVBoxLayout* p = new QVBoxLayout(panel);
+    p->setContentsMargins(2, 2, 2, 2);
+    p->setSpacing(2);
+
+    QWidget* hdr = new QWidget(panel);
+    QHBoxLayout* h = new QHBoxLayout(hdr);
+    h->setContentsMargins(4, 2, 4, 2);
+    QLabel* name = new QLabel(topic, hdr);
+    name->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    QPushButton* close_btn = new QPushButton(QStringLiteral("✕"), hdr);
+    close_btn->setToolTip(QStringLiteral("关闭图像窗口并移除该订阅"));
+    close_btn->setFixedSize(22, 22);
+    h->addWidget(name);
+    h->addStretch(1);
+    h->addWidget(close_btn);
+    p->addWidget(hdr);
+
+    QLabel* img = new QLabel(panel);
+    img->setAlignment(Qt::AlignCenter);
+    img->setMinimumSize(210, 130);
+    img->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    img->setStyleSheet(QStringLiteral(
+        "background-color:#202020; color:#777; border:1px solid #444;"));
+    img->setText(QStringLiteral("waiting for image..."));
+    p->addWidget(img, 1);
+
+    v.panel = panel;
+    v.image_label = img;
+    image_views_[t] = v;
+
+    // 创建浮动/可停靠面板：允许拖到四边嵌入或脱出浮动（保留自绘"✕"关订阅）
+    QDockWidget* dock = new QDockWidget(topic, this);
+    dock->setObjectName(QStringLiteral("img_") + topic);
+    dock->setWidget(panel);
+    dock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea |
+                          Qt::TopDockWidgetArea | Qt::BottomDockWidgetArea);
+    dock->setFeatures(QDockWidget::DockWidgetMovable |
+                      QDockWidget::DockWidgetFloatable);
+    dock->resize(420, 320);
+    v.dock = dock;
+
+    // 默认布局（仿 rviz）：左侧 Displays 信息列表，其下方（同列，左下角）
+    // 叠加停靠图像面板，不占用中央 3D 视图。第一个图像与 Displays 垂直分栏
+    // 并列；第二个再与第一个垂直分栏（两图同屏、可调占比）；第三个起与
+    // 最近一个合为标签页。任一面板都可拖动到上/下/左/右或脱出浮动。
+    if (!displays_dock_)
+        return;
+    if (!last_image_dock_) {
+        addDockWidget(Qt::LeftDockWidgetArea, dock);
+        splitDockWidget(displays_dock_, dock, Qt::Vertical);
+    } else if ((int)image_views_.size() <= 2) {
+        splitDockWidget(last_image_dock_, dock, Qt::Vertical);
+    } else {
+        tabifyDockWidget(last_image_dock_, dock);
+    }
+    last_image_dock_ = dock;
+
+    // 更新 map，挂接关窗动作与 resize 防抖
+    image_views_[t] = v;
+    connect(close_btn, &QPushButton::clicked, this,
+            [this, topic]() { close_image_view(topic); });
+    panel->installEventFilter(this);
+}
+
+void Visualize::close_image_view(const QString& topic)
+{
+    const std::string t = topic.toStdString();
+    auto it = image_views_.find(t);
+    if (it != image_views_.end()) {
+        if (last_image_dock_ == it->second.dock)
+            last_image_dock_ = nullptr;
+        // 删除 dock 会连带删除其内部的 panel（QDockWidget 拥有其 widget）
+        delete it->second.dock;
+        image_views_.erase(it);
+    }
+    // 无论关闭按钮触发还是 Remove 按钮触发，都移除对应订阅（幂等）
+    remove_topic(topic);
+}
+
+void Visualize::retarget_image_view(const QString& old_topic,
+                                    const QString& new_topic)
+{
+    const std::string o = old_topic.toStdString();
+    const std::string n = new_topic.toStdString();
+    auto it = image_views_.find(o);
+    if (it == image_views_.end())
+        return;
+    ImageView v = std::move(it->second);
+    image_views_.erase(it);
+    if (image_views_.count(n)) {
+        // 目标话题已有自己的图像窗口：本行窗口关闭（目标窗口保留）
+        if (last_image_dock_ == v.dock)
+            last_image_dock_ = nullptr;
+        if (v.dock)
+            v.dock->deleteLater();
+        return;
+    }
+    v.topic = new_topic;
+    if (v.panel)
+        v.panel->setProperty("image_topic", QVariant(new_topic));
+    if (v.dock)
+        v.dock->setWindowTitle(new_topic);   // 面板标题同步显示新话题
+    image_views_[n] = std::move(v);
+}
+
+void Visualize::paint_image(ImageView& view, bool smooth)
+{
+    if (!view.image_label || view.last_frame.isNull())
+        return;
+    const QSize area = view.image_label->size();
+    if (area.width() < 4 || area.height() < 4)
+        return;
+    QPixmap pm = QPixmap::fromImage(view.last_frame);
+    if (pm.size() != area)
+        pm = pm.scaled(area, Qt::KeepAspectRatio,
+                       smooth ? Qt::SmoothTransformation
+                              : Qt::FastTransformation);
+    view.image_label->setPixmap(pm);
+}
+
+bool Visualize::eventFilter(QObject* obj, QEvent* ev)
+{
+    if (ev->type() == QEvent::Resize && obj) {
+        // 拖动分隔条 / 拉伸窗口会高频触发 Resize：
+        // 1) 立即用快速缩放（FastTransformation，开销远小于平滑）重绘该窗口，
+        //    保证拖动过程实时跟手；
+        // 2) 启动防抖延迟，停顿 250ms 后对所有窗口做一次平滑精修。
+        const QString t = obj ? obj->property("image_topic").toString() : QString();
+        if (!t.isEmpty()) {
+            auto it = image_views_.find(t.toStdString());
+            if (it != image_views_.end())
+                paint_image(it->second, false);
+        }
+        if (image_smooth_timer_)
+            image_smooth_timer_->start();
+    }
+    return QMainWindow::eventFilter(obj, ev);
 }
 
 void Visualize::on_message(const bag_player::net_message& msg)
@@ -777,18 +1055,26 @@ void Visualize::flush()
 {
     // 快照缓冲，避免持锁做 Qt/VTK 操作
     struct RowSnap {
+        QString topic;              // 绑定话题（类型识别后据此建图像窗口）
         QTreeWidgetItem* item;      // 主线程持有，锁内取值后游离使用不再访问 rows_
         long count;
         std::string data_type;
         std::string info;
     };
     std::vector<RowSnap> snap;
+    std::vector<std::pair<std::string, ImageFrame>> frames;
     {
         std::lock_guard<std::mutex> lk(mtx_);
         snap.reserve(rows_.size());
         for (const auto& kv : rows_)
-            snap.push_back({kv.second.item, kv.second.count,
-                            kv.second.data_type, kv.second.last_info});
+            snap.push_back({QString::fromStdString(kv.first), kv.second.item,
+                            kv.second.count, kv.second.data_type,
+                            kv.second.last_info});
+        for (auto& kv : image_pending_)
+            if (kv.second.valid) {
+                frames.emplace_back(kv.first, kv.second);
+                kv.second.valid = false;   // 只取最新一帧，旧帧丢弃
+            }
         if (cloud_dirty_) {
             cloud_snap_.swap(cloud_pending_);
             cloud_pending_.clear();
@@ -819,6 +1105,24 @@ void Visualize::flush()
         }
         r.item->setText(2, status_format_count(r.count));
         r.item->setText(3, QString::fromStdString(r.info));
+        // 识别为 Image 话题后确保有图像窗口（幂等；Add 添加时类型已知会提前创建）
+        if (r.data_type == "sensor_msgs/Image")
+            ensure_image_view(r.topic);
+    }
+
+    // 把最新图像帧显示到对应图像窗口
+    for (auto& kv : frames) {
+        auto vit = image_views_.find(kv.first);
+        if (vit == image_views_.end())
+            continue;
+        const ImageFrame& f = kv.second;
+        if (f.width <= 0 || f.height <= 0 ||
+            (size_t)f.width * (size_t)f.height * 4 != f.rgba.size())
+            continue;
+        QImage img((const uchar*)f.rgba.data(), f.width, f.height,
+                   4 * f.width, QImage::Format_RGBA8888);
+        vit->second.last_frame = img.copy();   // 深度拷贝，脱离跨线程缓冲
+        paint_image(vit->second);
     }
 
     // 更新 3D 视图

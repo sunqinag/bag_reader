@@ -1,7 +1,8 @@
 #ifndef VISUALIZE_H
 #define VISUALIZE_H
 
-#include <QFrame>
+#include <QImage>
+#include <QMainWindow>
 #include <QString>
 #include <atomic>
 #include <map>
@@ -11,19 +12,27 @@
 #include <vector>
 
 class QComboBox;
+class QDockWidget;
+class QEvent;
 class QLabel;
 class QPushButton;
+class QSplitter;
+class QTimer;
 class QTreeWidget;
 class QTreeWidgetItem;
+class QWidget;
 
 namespace bag_player {
 struct net_message;
 }
 
-// Visualize：仿 ROS1 rviz 布局的可视化窗口。
+// Visualize：仿 ROS1 rviz 布局的可视化窗口（直接继承 QMainWindow，以 dock
+// 面板的方式承载图像显示，保证浮动/停靠行为与 rviz 一致）。
 //   左侧：信息列表（Name / datatype / 计数 / 信息，每条订阅为一个可折叠
 //         的 Display 行，Name 可双击重命名；展开含话题下拉框）+ Add / Remove
 //   右侧：3D 可视化区域（点云渲染 / 坐标轴；未启用 VTK 时退化为占位面板）
+//   图像：每个 sensor_msgs/Image 订阅对应一个 QDockWidget，可拖动停靠到
+//         上/下/左/右边缘或脱出浮动，不占用左栏固定区域。
 //
 // 话题来源：
 //   1) 启动命令行参数（每个参数即一个要订阅的话题）：
@@ -38,7 +47,9 @@ struct net_message;
 // （不触碰任何 Qt 对象）；构造时创建的 QTimer 在主线程周期调用 flush()，
 // 把缓冲同步到 QTreeWidget 与 VTK 渲染器。订阅连接本身也在独立线程中进行，
 // 保证 GUI 事件循环立即运行、窗口立即弹出。
-class Visualize : public QFrame
+// 注意：嵌套的 QMainWindow 作为子控件会导致中央布局失效（界面白板），
+// 因此本类自身即顶层 QMainWindow。
+class Visualize : public QMainWindow
 {
     Q_OBJECT
 public:
@@ -53,11 +64,20 @@ public:
     // 按 topic 名移除已添加的订阅（断开连接并删除列表行）。
     void remove_topic(const QString& topic);
 
+    // 清除所有订阅的统计数据（计数 / Info）与图像显示（帧区变黑图），
+    // 仅保留订阅配置（Display 行、话题绑定、图像窗口结构）。
+    void reset_stats();
+
     // 收到任意类型消息：刷新元信息行计数。可在后台线程调用。
     void on_message(const bag_player::net_message& msg);
 
     // 收到图像消息：记录图像尺寸/编码到信息列表。可在后台线程调用。
     void on_image(const QString& topic, int width, int height, const QString& encoding);
+
+    // 收到图像像素帧（RGBA8，与 topic 的背景线程解码产物）：作为该话题
+    // 图像窗口的最新一帧缓存，主线程 flush() 负责显示。可在后台线程调用。
+    void on_image_frame(const QString& topic, int width, int height,
+                        std::vector<char> rgba8);
 
     // 收到点坐标消息：记录坐标到信息列表。可在后台线程调用。
     void on_point(const QString& topic, double x, double y, double z);
@@ -85,13 +105,57 @@ private:
     void build_ui();
     void flush();   // 主线程：把跨线程缓冲同步到 UI 与 3D 视图
 
+protected:
+    // 图像窗口 resize 时按新尺寸重新缩放当前帧
+    bool eventFilter(QObject* obj, QEvent* ev) override;
+
+private:
+
     QString status_format_count(long n) const;
 
     // 左侧信息列表（左栏布局自上而下：Add / Remove 按钮 + 列表 + 状态条）
     QTreeWidget* tree_ = nullptr;
     QPushButton* add_btn_ = nullptr;
     QPushButton* remove_btn_ = nullptr;
+    QPushButton* reset_btn_ = nullptr;   // 清除统计信息与图像显示，保留订阅配置
     QLabel* status_label_ = nullptr;   // 底部单行状态反馈（每次覆盖，不塞入列表）
+
+    // 本类自身即顶层 QMainWindow：中央值为 3D 视图；左侧停靠"Displays"信息
+    // 列表面板，其下方（同列，左下角）默认停靠各图像面板。任一图像面板
+    // 都可拖动到上/下/左/右嵌入或脱出浮动，不占用中央 3D 区域。
+    QDockWidget* displays_dock_ = nullptr;   // 左侧信息列表（Displays 面板）
+    QDockWidget* last_image_dock_ = nullptr;   // 最近创建/加入的图像 dock
+
+    // 图像窗口（仅主线程访问）。每个 sensor_msgs/Image 订阅对应一个窗口，
+    // 左上角有关闭按钮：点击后关闭该窗口并移除对应订阅。
+    struct ImageView {
+        QWidget* panel = nullptr;      // 图像窗口（标题栏 + 帧显示区）
+        QDockWidget* dock = nullptr;   // 承载 panel 的可浮动停靠面板
+        QLabel* image_label = nullptr; // 帧显示区
+        QImage last_frame;             // 最近一帧（resize 重缩放用）
+        QString topic;                 // 当前绑定话题
+    };
+    std::map<std::string, ImageView> image_views_;
+
+    // 跨线程图像帧缓冲：接收线程写（on_image_frame），主线程 flush 读。
+    struct ImageFrame {
+        int width = 0;
+        int height = 0;
+        bool valid = false;
+        std::vector<char> rgba;        // RGBA8 像素（后台线程已解码）
+    };
+    std::map<std::string, ImageFrame> image_pending_;
+
+    // 图像窗口辅助（仅主线程调用）：
+    void ensure_image_view(const QString& topic);     // 无可建，有则幂等
+    void close_image_view(const QString& topic);      // 关窗（不区分触发源）
+    void retarget_image_view(const QString& old_topic,
+                             const QString& new_topic);  // 下拉切换时重绑定
+    void paint_image(ImageView& view, bool smooth = false); // 按 label 尺寸缩放显示当前帧
+
+    // 拖动分隔条 / 拉伸窗口时 Resize 高频触发：实时跟手用快速缩放（flush 中），
+    // 停顿 250ms 后由该定时器对所有图像窗口做一次平滑精修。
+    QTimer* image_smooth_timer_ = nullptr;
 
     // rviz 风格 Display 行相关的私有辅助（仅主线程调用）：
     QTreeWidgetItem* make_display_item(const QString& topic, const std::string& data_type); // 建可折叠行（含话题下拉子行）
