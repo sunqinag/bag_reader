@@ -737,26 +737,50 @@ protected:
         QMenu menu(this);
         QAction* clear = menu.addAction(QStringLiteral("\u6e05\u7a7a\u6240\u6709\u66f2\u7ebf"));
         connect(clear, &QAction::triggered, this, [this]() { clearAll(); });
+        if (curves_.size() > 1) {
+            menu.addSeparator();
+            QActionGroup* grp = new QActionGroup(&menu);
+            grp->setExclusive(true);
+            QAction* off = menu.addAction(QStringLiteral("\u53d6\u6d88\u5206\u5272"));
+            off->setCheckable(true);
+            off->setChecked(split_ == PlotSplit::None);
+            grp->addAction(off);
+            QAction* hs = menu.addAction(QStringLiteral("\u6c34\u5e73\u5206\u5272\uff08\u4e0a\u4e0b\u591a\u884c\uff09"));
+            hs->setCheckable(true);
+            hs->setChecked(split_ == PlotSplit::Horizontal);
+            grp->addAction(hs);
+            QAction* vs = menu.addAction(QStringLiteral("\u5782\u76f4\u5206\u5272\uff08\u5de6\u53f3\u591a\u5217\uff09"));
+            vs->setCheckable(true);
+            vs->setChecked(split_ == PlotSplit::Vertical);
+            grp->addAction(vs);
+            connect(off, &QAction::triggered, this, [this] {
+                split_ = PlotSplit::None;
+                update();
+            });
+            connect(hs, &QAction::triggered, this, [this] {
+                split_ = PlotSplit::Horizontal;
+                update();
+            });
+            connect(vs, &QAction::triggered, this, [this] {
+                split_ = PlotSplit::Vertical;
+                update();
+            });
+        }
         menu.exec(e->globalPos());
     }
 
     void paintGL() override
     {
-        QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing, true);
+        QPainter p0(this);
+        p0.setRenderHint(QPainter::Antialiasing, true);
         const QRectF r = QRectF(rect());
         if (r.width() < 60 || r.height() < 40)
             return;
+        p0.fillRect(r, QColor(0x18, 0x1c, 0x20));
+        p0.end();
 
-        // 深色画布（标题在自绘 dock 标题栏里，这里只画数据区）
-        p.fillRect(r, QColor(0x18, 0x1c, 0x20));
-        const double padL = 56, padT = 14, padR = 12, padB = 22;
-        const QRectF chart = r.adjusted(padL, padT, -padR, -padB);
-        if (chart.width() < 20 || chart.height() < 20)
-            return;
-
-        // ---- 时间窗口：右端 = 最新样本。数据不足一个滚动窗口时把可视区间
-        // 缩到实际数据跨度（留 15% 边距），曲线始终铺满横轴而不是挤在一侧 ----
+        // ---- 时间窗口（全局共享）：右端 = 最新样本。数据不足一个滚动窗口时
+        // 缩到实际跨度（留 15% 边距），曲线铺满横轴而不是挤在一侧 ----
         double tEnd = -std::numeric_limits<double>::max();
         double tBeg = std::numeric_limits<double>::max();
         size_t total = 0;
@@ -776,111 +800,140 @@ protected:
         double win = kPlotTimeWindow;
         if (anyData) {
             const double span = std::max(tEnd - tBeg, 0.0);
-            // 数据不足一个滚动窗口时，窗口宽度直接等于实际跨度：
-            // tLeft == tBeg，曲线从横轴最左铺到最右，不留左端空白。
             if (span > 0.0 && span < win)
                 win = std::max(span, 0.05);
         }
         const double tLeft = anyData ? tEnd - win : 0.0;
 
-        // ---- Y 轴自适应范围（只统计窗口内的有限值） ----
-        double yLo = std::numeric_limits<double>::max();
-        double yHi = -std::numeric_limits<double>::max();
-        for (const auto& cur : curves_) {
-            if (!cur.visible)
-                continue;
-            const size_t n = cur.t.size();
-            size_t start = 0;
-            if (anyData)
-                while (start < n && cur.t[start] < tLeft)
-                    ++start;
-            for (size_t i = start; i < n; ++i) {
-                const double v = cur.v[i];
-                if (std::isfinite(v)) {
-                    yLo = std::min(yLo, v);
-                    yHi = std::max(yHi, v);
+        // ---- 分割布局：行 x 列网格。水平=上下多行，垂直=左右多列，
+        // 每条曲线独占一格，共享时间轴、各自 Y 自适应 ----
+        const size_t ncur = curves_.size();
+        const double padL = 56, padT = 14, padR = 12, padB = 22;
+        const QRectF chart = r.adjusted(padL, padT, -padR, -padB);
+        if (chart.width() < 20 || chart.height() < 20)
+            return;
+        const size_t ncols = (split_ == PlotSplit::Vertical && ncur > 0) ? ncur : 1;
+        const size_t nrows = (split_ == PlotSplit::Horizontal && ncur > 0) ? ncur : 1;
+        const double cw = chart.width() / (double)ncols;
+        const double chh = chart.height() / (double)nrows;
+        legend_rects_.clear();
+
+        for (size_t rw = 0; rw < nrows; ++rw) {
+            for (size_t cl = 0; cl < ncols; ++cl) {
+                const QRectF cell(chart.left() + cl * cw, chart.top() + rw * chh,
+                                  cw, chh);
+                // 本格覆盖的曲线区间（单图模式含全部曲线）
+                const size_t beg = (split_ == PlotSplit::None) ? 0 : cl + rw;
+                const size_t num = (split_ == PlotSplit::None) ? ncur : 1;
+                // 子图内边距：窄格等比收缩，避免刻度文字互相挤压
+                const double l = std::min(padL, cw * 0.32);
+                const double t = std::min(padT, chh * 0.18);
+                const double rr = std::min(padR, cw * 0.10);
+                const double b = std::min(padB, chh * 0.16);
+                const QRectF sub = cell.adjusted(l, t, -rr, -b);
+                if (sub.width() < 6 || sub.height() < 6)
+                    continue;
+
+                // ---- 本格 Y 轴自适应（只统计本格曲线的窗口内有限值）----
+                double yLo = std::numeric_limits<double>::max();
+                double yHi = -std::numeric_limits<double>::max();
+                for (size_t i = beg; i < beg + num; ++i) {
+                    const Curve& cur = curves_[i];
+                    if (!cur.visible)
+                        continue;
+                    const size_t n = cur.t.size();
+                    size_t start = 0;
+                    if (anyData)
+                        while (start < n && cur.t[start] < tLeft)
+                            ++start;
+                    for (size_t k = start; k < n; ++k) {
+                        const double v = cur.v[k];
+                        if (std::isfinite(v)) {
+                            yLo = std::min(yLo, v);
+                            yHi = std::max(yHi, v);
+                        }
+                    }
                 }
-            }
-        }
-        if (yLo > yHi) {
-            yLo = 0.0;
-            yHi = 1.0;
-        }
-        if (yHi - yLo < 1e-12) {   // 常值曲线也要有线
-            yLo -= 0.5;
-            yHi += 0.5;
-        }
-        const double padY = (yHi - yLo) * 0.1;
-        yLo -= padY;
-        yHi += padY;
+                if (yLo > yHi) {
+                    yLo = 0.0;
+                    yHi = 1.0;
+                }
+                if (yHi - yLo < 1e-12) {   // 常值曲线也要有线
+                    yLo -= 0.5;
+                    yHi += 0.5;
+                }
+                const double padY = (yHi - yLo) * 0.1;
+                yLo -= padY;
+                yHi += padY;
 
-        // ---- 网格 + 刻度 ----
-        p.setPen(QColor(0x28, 0x2d, 0x33));
-        for (int i = 0; i <= 4; ++i) {
-            const double fy = chart.top() + chart.height() * i / 4.0;
-            p.drawLine(QPointF(chart.left(), fy), QPointF(chart.right(), fy));
-        }
-        for (int i = 1; i < 6; ++i) {
-            const double fx = chart.left() + chart.width() * i / 6.0;
-            p.drawLine(QPointF(fx, chart.top()), QPointF(fx, chart.bottom()));
-        }
-        p.setPen(QColor(0x6f, 0x76, 0x7d));
-        for (int i = 0; i <= 4; ++i) {
-            const double fy = chart.top() + chart.height() * i / 4.0;
-            const double value = yHi - (yHi - yLo) * i / 4.0;
-            p.drawText(QRectF(0, fy - 8, padL - 8, 16),
-                       Qt::AlignRight | Qt::AlignVCenter, formatNumber(value));
-        }
-        if (anyData) {   // X 轴时间刻度：相对最新时刻的秒数提示
-            for (int i = 0; i <= 6; ++i) {
-                const double fx = chart.left() + chart.width() * i / 6.0;
-                const double rel = (i / 6.0 - 1.0) * win;               // <= 0
-                p.drawText(QRectF(fx - 20, chart.bottom() + 3, 40, 14),
-                           Qt::AlignHCenter | Qt::AlignTop, formatRelative(rel));
-            }
-        }
+                // ---- 网格 + 刻度 ----
+                QPainter p(this);
+                p.setRenderHint(QPainter::Antialiasing, true);
+                p.setPen(QColor(0x28, 0x2d, 0x33));
+                for (int i = 0; i <= 4; ++i) {
+                    const double fy = sub.top() + sub.height() * i / 4.0;
+                    p.drawLine(QPointF(sub.left(), fy), QPointF(sub.right(), fy));
+                }
+                for (int i = 1; i < 6; ++i) {
+                    const double fx = sub.left() + sub.width() * i / 6.0;
+                    p.drawLine(QPointF(fx, sub.top()), QPointF(fx, sub.bottom()));
+                }
+                p.setPen(QColor(0x6f, 0x76, 0x7d));
+                for (int i = 0; i <= 4; ++i) {
+                    const double fy = sub.top() + sub.height() * i / 4.0;
+                    const double value = yHi - (yHi - yLo) * i / 4.0;
+                    p.drawText(QRectF(cell.left(), fy - 8, l - 8, 16),
+                               Qt::AlignRight | Qt::AlignVCenter, formatNumber(value));
+                }
+                if (anyData && rw == nrows - 1) {   // X 轴刻度只在最后一行画
+                    for (int i = 0; i <= 6; ++i) {
+                        const double fx = sub.left() + sub.width() * i / 6.0;
+                        const double rel = (i / 6.0 - 1.0) * win;
+                        p.drawText(QRectF(fx - 20, sub.bottom() + 3, 40, 14),
+                                   Qt::AlignHCenter | Qt::AlignTop, formatRelative(rel));
+                    }
+                }
 
-        // ---- 空态 / 拖拽悬停提示 ----
-        if (curves_.empty()) {
-            p.setPen(QColor(0x5f, 0x66, 0x6d));
-            p.drawText(chart, Qt::AlignCenter,
-                       QStringLiteral("\u62d6\u52a8\u5de6\u4fa7 Imu \u4fe1\u606f\u680f\u7684\u5b57\u6bb5\u5230\u6b64\u5904\u7ed8\u56fe\n\u4f8b\u5982\u62d6\u52a8 angular velocity \u751f\u6210 x/y/z \u4e09\u6761\u66f2\u7ebf"));
-        } else if (dragging_) {
-            p.setPen(QColor(0x2f, 0x6f, 0xbf));
-            p.drawRect(chart.adjusted(0, 0, -1, -1));
-        }
-        p.end();   // 退出 QPainter，转入原生 GL 阶段
+                // ---- 空态 / 拖拽悬停提示（只画在首格）----
+                if (curves_.empty()) {
+                    p.setPen(QColor(0x5f, 0x66, 0x6d));
+                    p.drawText(chart, Qt::AlignCenter,
+                               QStringLiteral("\u62d6\u52a8\u5de6\u4fa7 Imu \u4fe1\u606f\u680f\u7684\u5b57\u6bb5\u5230\u6b64\u5904\u7ed8\u56fe\n\u4f8b\u5982\u62d6\u52a8 angular velocity \u751f\u6210 x/y/z \u4e09\u6761\u66f2\u7ebf"));
+                } else if (dragging_ && rw == 0 && cl == 0) {
+                    p.setPen(QColor(0x2f, 0x6f, 0xbf));
+                    p.drawRect(chart.adjusted(0, 0, -1, -1));
+                }
+                p.end();
 
-        // ---- 曲线：原生 OpenGL（VBO + GL_LINE_STRIP，仿 Pangolin 管线）----
-        // CPU 每帧只做“顶点数组上传 + 一次 draw call”，光栅化交给 GPU；
-        // 每曲线按步长抽样、单帧点数封顶 kMaxDrawnPoints，上传量也有上界。
-        render_curves_native(chart, tLeft, win, yLo, yHi, anyData);
+                // ---- 曲线：原生 OpenGL（只画本格的曲线）----
+                render_curves_native(sub, tLeft, win, yLo, yHi, anyData, beg, num);
 
-        // ---- 图例（在曲线之上再画一层，避免半透明底色与文字被曲线盖过）----
-        {
-            QPainter p2(this);
-            p2.setRenderHint(QPainter::Antialiasing, true);
-            const QFontMetrics fm = p2.fontMetrics();
-            int ly = (int)chart.top() + 4;
-            legend_rects_.clear();
-            for (size_t i = 0; i < curves_.size(); ++i) {
-                const Curve& cur = curves_[i];
-                const int w = fm.horizontalAdvance(cur.label) + 18;
-                const QRectF lr(chart.right() - w - 6, ly, w, 16);
-                legend_rects_.push_back(lr);
-                p2.fillRect(lr, QColor(0, 0, 0, 130));
-                p2.setBrush(QBrush());
-                p2.drawRect(QRectF(lr.left() + 3, lr.top() + 4, 9, 9));
-                p2.fillRect(QRectF(lr.left() + 4, lr.top() + 5, 7, 7),
-                            cur.visible ? cur.color : QColor(0x55, 0x5a, 0x60));
-                p2.setPen(cur.visible ? QColor(0xe8, 0xe8, 0xe8)
-                                      : QColor(0x77, 0x7c, 0x82));
-                p2.drawText(QRectF(lr.left() + 15, lr.top(), lr.width() - 19, 16),
-                            Qt::AlignLeft | Qt::AlignVCenter, cur.label);
-                if (!cur.visible)   // 隐藏的曲线：文字加删除线
-                    p2.drawLine(QPointF(lr.left() + 15, ly + 8.5),
-                                QPointF(lr.right() - 3, ly + 8.5));
-                ly += 18;
+                // ---- 图例（本格曲线的图例叠在本格右上角）----
+                if (!curves_.empty()) {
+                    QPainter p2(this);
+                    p2.setRenderHint(QPainter::Antialiasing, true);
+                    const QFontMetrics fm = p2.fontMetrics();
+                    int ly = (int)sub.top() + 4;
+                    for (size_t i = beg; i < beg + num; ++i) {
+                        const Curve& cur = curves_[i];
+                        const int w = fm.horizontalAdvance(cur.label) + 18;
+                        const QRectF lr(sub.right() - w - 6, ly, w, 16);
+                        legend_rects_.push_back(lr);
+                        p2.fillRect(lr, QColor(0, 0, 0, 130));
+                        p2.setBrush(QBrush());
+                        p2.drawRect(QRectF(lr.left() + 3, lr.top() + 4, 9, 9));
+                        p2.fillRect(QRectF(lr.left() + 4, lr.top() + 5, 7, 7),
+                                    cur.visible ? cur.color : QColor(0x55, 0x5a, 0x60));
+                        p2.setPen(cur.visible ? QColor(0xe8, 0xe8, 0xe8)
+                                              : QColor(0x77, 0x7c, 0x82));
+                        p2.drawText(QRectF(lr.left() + 15, lr.top(), lr.width() - 19, 16),
+                                    Qt::AlignLeft | Qt::AlignVCenter, cur.label);
+                        if (!cur.visible)   // 隐藏的曲线：文字加删除线
+                            p2.drawLine(QPointF(lr.left() + 15, ly + 8.5),
+                                        QPointF(lr.right() - 3, ly + 8.5));
+                        ly += 18;
+                    }
+                }
             }
         }
     }
@@ -897,7 +950,9 @@ private:
         std::deque<double> v;   // 采样值
     };
     std::vector<Curve> curves_;
-    std::vector<QRectF> legend_rects_;   // 图例点击命中区（与 curves_ 顺序一致）
+    std::vector<QRectF> legend_rects_;   // 图例点击命中区（与曲线顺序一致）
+    enum class PlotSplit { None, Horizontal, Vertical };
+    PlotSplit split_ = PlotSplit::None;   // 右键菜单：水平/垂直分割，每条曲线一子图
     bool dragging_ = false;
 
     // ---- 原生 OpenGL：VBO + GL_LINE_STRIP（仿 Pangolin）----
@@ -938,7 +993,8 @@ private:
     }
 
     void render_curves_native(const QRectF& chart, double tLeft, double win,
-                              double yLo, double yHi, bool anyData)
+                              double yLo, double yHi, bool anyData,
+                              size_t beg = 0, size_t num = (size_t)-1)
     {
         if (curves_.empty() || !plot_prog_)
             return;
@@ -959,7 +1015,9 @@ private:
         std::vector<float> pts;
         pts.reserve(2 * kMaxDrawnPoints + 8);
         const double denom = std::max(win, 1e-9);
-        for (const auto& cur : curves_) {
+        const size_t nmax = (num == (size_t)-1) ? curves_.size() : beg + num;
+        for (size_t ci = beg; ci < nmax; ++ci) {
+            const Curve& cur = curves_[ci];
             if (!cur.visible)
                 continue;
             const size_t n = cur.t.size();
@@ -1560,16 +1618,6 @@ void Visualize::build_ui()
     list_layout->addWidget(bar);
     list_layout->addWidget(tree_, 1);
 
-    // 底部单行状态条：连接/扫描/错误等状态反馈每次都覆盖显示，
-    // 不往主题列表里塞行，保证列表只含真实订阅话题。
-    status_label_ = new QLabel(list_panel);
-    status_label_->setObjectName(QStringLiteral("status_label"));
-    status_label_->setFrameStyle(QFrame::StyledPanel | QFrame::Sunken);
-    status_label_->setWordWrap(true);
-    status_label_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-    status_label_->setMinimumHeight(30);
-    status_label_->setText(QStringLiteral("ready"));
-    list_layout->addWidget(status_label_);
 
     // 左栏信息列表：以 Displays dock 面板形式停靠在窗体左侧（见下方布局代码）
     left_layout->addWidget(list_panel);
@@ -2307,38 +2355,21 @@ void Visualize::launch_subscribe(const QString& topic)
             if (!ok || sub->cancelled.load())
                 break;
 
-            // 回主线程更新状态与重连时清理：以 qApp 为接收人可避免窗口已关闭时悬垂。
-            // 重新播放时若不清理，上一轮的 Plot 曲线样本会与新时间戳的数据叠加。
-            const QString msg =
-                QStringLiteral("subscribed: %1").arg(QString::fromStdString(t));
+            // 重连时清理：重新播放时间戳从 0 开始，若不清除，上一轮的 Plot
+            // 曲线样本会与新数据叠加。以 qApp 为接收人避免窗口关闭后悬垂。
             const bool relinked = !first_subscribe;
             first_subscribe = false;
             const std::string tt = t;
-            QMetaObject::invokeMethod(qApp, [msg, relinked, tt]() {
+            QMetaObject::invokeMethod(qApp, [relinked, tt]() {
                 Visualize* v = g_vis.load(std::memory_order_relaxed);
                 if (!v)
                     return;
                 if (relinked)
                     v->clear_plot_topic(QString::fromStdString(tt));
-                v->notify(msg);
             }, Qt::QueuedConnection);
 
             // 阻塞等待本次数据流结束（收到 END 帧 / 发布端退出 / 主动断开）
             S.wait();
-
-            if (sub->cancelled.load() ||
-                !g_vis.load(std::memory_order_relaxed))
-                break;
-
-            // 播放结束：提示并自动回到等待发布端状态
-            const QString msg2 = QStringLiteral(
-                "playback finished: %1, listening for next publish...")
-                                     .arg(QString::fromStdString(t));
-            QMetaObject::invokeMethod(qApp, [msg2]() {
-                Visualize* v = g_vis.load(std::memory_order_relaxed);
-                if (v)
-                    v->notify(msg2);
-            }, Qt::QueuedConnection);
         }
     }).detach();
 
@@ -2446,7 +2477,6 @@ void Visualize::reset_stats()
             kv.second.image_label->setText(QStringLiteral("cleared"));
         }
     }
-    notify(QStringLiteral("统计信息已清除"));
 }
 
 // ==========================================================================
@@ -2756,13 +2786,6 @@ void Visualize::on_pointcloud(const QString& topic, const std::vector<float>& xy
     pc.transformer = it->second.color_transformer;   // 随该话题下拉同步（列出后取最新快照也可）
     pc.dirty = true;
     it->second.last_info = "points " + std::to_string(take / 3);
-}
-
-void Visualize::notify(const QString& text)
-{
-    // 底部状态条单行覆盖显示（仅主线程调用），不往主题列表里塞行
-    if (status_label_)
-        status_label_->setText(text);
 }
 
 QString Visualize::status_format_count(long n) const

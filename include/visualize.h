@@ -105,7 +105,6 @@ public:
                        size_t max_points = 1 << 18);
 
     // 在底部状态条显示一条状态（连接状态、错误提示等）；仅限主线程调用。
-    void notify(const QString& text);
 
     // 手动刷新一次渲染（VTK 需要主线程调用；非 VTK 构建直接返回）。
     void refresh3D();
@@ -138,7 +137,6 @@ private:
     QPushButton* add_btn_ = nullptr;
     QPushButton* remove_btn_ = nullptr;
     QPushButton* reset_btn_ = nullptr;   // 清除统计信息与图像显示，保留订阅配置
-    QLabel* status_label_ = nullptr;   // 底部单行状态反馈（每次覆盖，不塞入列表）
 
     // 本类自身即顶层 QMainWindow：中央值为 3D 视图；左侧停靠"Displays"信息
     // 列表面板，其下方（同列，左下角）默认停靠各图像面板。任一图像面板
