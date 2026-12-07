@@ -9,8 +9,10 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
+class PlotChart;
 class QComboBox;
 class QDockWidget;
 class QEvent;
@@ -82,6 +84,16 @@ public:
     // 收到点坐标消息：记录坐标到信息列表。可在后台线程调用。
     void on_point(const QString& topic, double x, double y, double z);
 
+    // 收到 IMU 消息：把四元数/角速度/线性加速度写入该行详情，
+    // 展开的 Imu 详情子行实时显示数值；同时把各分量压入 Plot 采样缓冲
+    // （折线图跨线程数据源）。sec/nsec 为消息 ROS 时间戳。
+    // 可在后台线程调用。
+    void on_imu(const QString& topic,
+                double ox, double oy, double oz, double ow,
+                double ax, double ay, double az,
+                double lx, double ly, double lz,
+                uint64_t sec, uint64_t nsec);
+
     // 收到点云消息：把 x/y/z 与每点强度/颜色送入右侧 3D 视图
     // （最多 max_points 个点）。intensity/rgba 与有效点一一对应；
     // 无对应字段时 intensity 置 NaN、rgba 置 0。可在后台线程调用；
@@ -101,6 +113,10 @@ public:
     // 弹出"Add Topic"子窗口：后台枚举发布端当前所有可用 topic，
     // 展示在列表里；双击某一行即调用 add_topic 加入订阅。
     void show_topic_picker();
+
+    // 添加一个 Plot 折线图浮动窗口（Add 弹窗 → Add Widget → Plot）。
+    // 默认停靠位置与图像窗口一致（左下角停靠区），可拖动/浮动。
+    void add_plot(const QString& title = QStringLiteral("Plot"));
 
     // 按 topic 切换到同类型的另一话题（Display 行的下拉框触发；行沿用不复建）。
     void switch_topic(QTreeWidgetItem* item, const QString& new_topic);
@@ -133,9 +149,10 @@ private:
     // 图像窗口（仅主线程访问）。每个 sensor_msgs/Image 订阅对应一个窗口，
     // 左上角有关闭按钮：点击后关闭该窗口并移除对应订阅。
     struct ImageView {
-        QWidget* panel = nullptr;      // 图像窗口（标题栏 + 帧显示区）
+        QWidget* panel = nullptr;      // 图像窗口（帧显示区）
         QDockWidget* dock = nullptr;   // 承载 panel 的可浮动停靠面板
         QLabel* image_label = nullptr; // 帧显示区
+        QLabel* title_label = nullptr; // 单层标题栏中的话题名（retarget 时同步）
         QImage last_frame;             // 最近一帧（resize 重缩放用）
         QString topic;                 // 当前绑定话题
     };
@@ -161,12 +178,27 @@ private:
     // 停顿 250ms 后由该定时器对所有图像窗口做一次平滑精修。
     QTimer* image_smooth_timer_ = nullptr;
 
+    // ---- Plot 折线图窗口（Add Widget 添加，仿图像窗口：可停靠/浮动）----
+    struct PlotView {
+        QWidget* panel       = nullptr;   // 面板（标题栏 + 折线图区）
+        QDockWidget* dock    = nullptr;   // 承载 panel 的可浮动停靠面板
+        PlotChart*  chart    = nullptr;   // 折线图控件（cpp 内定义）
+        QString title;                    // 唯一标题（Plot / Plot 2 / …）
+    };
+    std::vector<PlotView> plot_views_;
+    QDockWidget* last_plot_dock_ = nullptr;   // 最近创建/加入的 Plot dock
+
+    // 折线图辅助（仅主线程调用）：
+    void close_plot_view(const QString& title);   // 关闭 Plot 窗口（无订阅可拆）
+
     // rviz 风格 Display 行相关的私有辅助（仅主线程调用）：
     QTreeWidgetItem* make_display_item(const QString& topic, const std::string& data_type); // 建可折叠行（含话题下拉子行）
     QComboBox* combo_of(QTreeWidgetItem* item) const;              // 取某 Display 行绑定的下拉框
     void populate_combo(QTreeWidgetItem* item, const std::string& type);  // 填同类型 topic 列表
     void refresh_combos();                                         // 扫描结果更新后刷新全部下拉
     void ensure_color_row(QTreeWidgetItem* item);                  // PointCloud2 行的 Color Transformer 下拉
+    void ensure_imu_row(QTreeWidgetItem* item,
+                       const QString& orient, const QString& ang, const QString& acc);  // Imu 三个数值子行（幂等刷新）
     void launch_subscribe(const QString& topic);                   // 后台订阅公共部分（add/switch 复用）
 
     // 右侧 3D 视图（pimpl 隐藏 VTK 类型，便于无 VTK 构建）
@@ -185,6 +217,9 @@ private:
         long count = 0;
         std::string data_type;             // 消息到达后自动识别的类型（如 sensor_msgs/Imu）
         std::string last_info;             // 最新一条消息的附加信息（尺寸/点数/坐标等）
+        std::string imu_orient;            // Imu 四元数 (x,y,z,w)
+        std::string imu_ang;               // Imu 角速度 (x,y,z) rad/s
+        std::string imu_acc;               // Imu 线性加速度 (x,y,z) m/s^2
         std::string color_transformer = "FlatColor";  // PointCloud2 着色方式（Color Transformer 下拉）
         int size_pixels = 2;       // Size (Pixels)：点渲染大小（vtk 像素）
         double size_m = 0.0;       // Size (m)：>0 时按距离换算像素，0 表示禁用
@@ -218,6 +253,16 @@ private:
         std::string transformer;       // 该话题当前着色方式（随下拉同步）
     };
     std::map<std::string, PendingCloud> cloud_pending_;
+
+    // 跨线程 IMU 采样缓冲（Plot 折线图数据源，仿 PlotJuggler 拖拽绘图）。
+    // key = 话题 -> 字段名（如 "angular_velocity.x"）-> 样本队列；
+    // 每个样本为 (时间秒, 值)，后台线程 on_imu 追加，主线程 flush 取走
+    // 后按字段喂给各 PlotChart 曲线。字段组分量：
+    //   orientation(x/y/z/w) / angular_velocity(x/y/z) / linear_acceleration(x/y/z)
+    static constexpr size_t kPlotFieldCap = 2048;   // 单字段缓冲上限（超标丢弃最旧）
+    std::map<std::string,
+             std::map<std::string, std::vector<std::pair<double, double>>>>
+        plot_sample_pending_;
 };
 
 #endif // VISUALIZE_H

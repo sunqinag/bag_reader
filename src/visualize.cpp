@@ -34,14 +34,24 @@
 #include <QColor>
 #include <QColorDialog>
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QDialog>
 #include <QDockWidget>
+#include <QDrag>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
+#include <QMimeData>
 #include <QEvent>
+#include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QImage>
 #include <QLabel>
+#include <QListWidget>
 #include <QMainWindow>
+#include <QPainter>
+#include <QPainterPath>
 #include <QAction>
 #include <QActionGroup>
 #include <QMenu>
@@ -49,29 +59,44 @@
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QNativeGestureEvent>
+#include <QOpenGLBuffer>
+#include <QOpenGLFunctions>
+#include <QOpenGLShader>
+#include <QOpenGLShaderProgram>
+#include <QOpenGLVertexArrayObject>
+#include <QOpenGLWidget>
+#include <QSurfaceFormat>
+#include <QVector2D>
+#include <QVector4D>
 #include <QPixmap>
+#include <QPolygonF>
 #include <QWheelEvent>
 #include <QPushButton>
 #include <QSettings>
+#include <QStringList>
 #include <QSizePolicy>
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QSplitter>
+#include <QTabWidget>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cstdio>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <mutex>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef BAG_PLAYER_HAVE_VTK_VIZ
@@ -451,6 +476,562 @@ public:
 // 用原子指针：事件回调先判空（窗口关闭后置 null），避免悬垂访问。
 static std::atomic<Visualize*> g_vis{nullptr};
 
+
+// ==========================================================================
+// PlotChart —— 基于 QOpenGLWidget 的 GPU 折线图控件（不依赖 QtCharts，
+// 仿 PlotJuggler 交互）。绘制由 OpenGL 图形引擎完成：线段/文本/填充都
+// 变成 GPU 指令，数据量大时仍保持流畅（软渲染"限流"优化的基础上再换引擎）。
+// 本身不订阅任何话题：数据来自 Visualize::flush 喂入的跨线程采样缓冲；
+// 也可以把左侧信息栏的 Imu 字段标签直接拖入画布开始绘图——拖动 angular
+// velocity / linear acceleration 自动生成 x / y / z 三条曲线，
+// orientation 生成 x / y / z / w 四条。
+// 渲染：深色画布 + 网格 + 自适应 Y 轴 + 最近 10s 滚动时间窗 + 右上角图例。
+// 右键曲线区域可移除单条曲线或清空全部。
+// ==========================================================================
+
+// 拖放 MIME 类型：信息栏 IMU 字段标签 -> Plot 画布的自定义数据格式
+static const char kPlotFieldMime[] = "application/x-rviz-plot-field";
+
+// 单条曲线样本上限（滚动窗口：超出丢弃最旧样本，防止无界增长）
+static const size_t kPlotCurveCap = 2048;
+// 单条曲线单帧最多绘制的点数：超出按步长抽样，保证每帧绘制代价有界
+static const size_t kMaxDrawnPoints = 900;
+
+// 时间窗宽（秒）
+static const double kPlotTimeWindow = 10.0;
+
+// 可拖拽的 IMU 字段标签：按住左键把 (话题, 字段组) 拖入 Plot 画布。
+class PlotFieldDragLabel : public QLabel
+{
+public:
+    PlotFieldDragLabel(const QString& topic, const QString& group,
+                       const QString& title, QWidget* parent = nullptr)
+        : QLabel(title, parent), topic_(topic), group_(group)
+    {
+        setContentsMargins(6, 2, 6, 2);
+        setCursor(Qt::OpenHandCursor);
+        // 拖拽与文本选择语义冲突：这里只作拖拽源，不再响应复制选择
+        setTextInteractionFlags(Qt::NoTextInteraction);
+    }
+
+private:
+    QString payload() const
+    {
+        // 载荷为两行文本：话题名 \n 字段组名（dropEvent 解析）
+        return topic_ + QLatin1Char('\n') + group_;
+    }
+    QPixmap dragPixmap() const
+    {
+        QPixmap pm(240, 22);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        p.setPen(QColor(0xd7, 0xda, 0xe0));
+        p.drawText(QRectF(0, 0, 240, 22), Qt::AlignVCenter | Qt::AlignLeft, text());
+        return pm;
+    }
+
+protected:
+    void mousePressEvent(QMouseEvent* e) override
+    {
+        if (e->button() == Qt::LeftButton)
+            press_pos_ = e->pos();
+        QLabel::mousePressEvent(e);
+        e->accept();   // 拦截：避免事件冒泡给树控件（选中/框选/自动滚动）拖慢拖拽
+    }
+    void mouseMoveEvent(QMouseEvent* e) override
+    {
+        if ((e->buttons() & Qt::LeftButton) && !press_pos_.isNull() &&
+            (e->pos() - press_pos_).manhattanLength() >=
+                QApplication::startDragDistance()) {
+            QDrag* drag = new QDrag(this);
+            QMimeData* md = new QMimeData;
+            md->setData(QLatin1String(kPlotFieldMime), payload().toUtf8());
+            drag->setMimeData(md);
+            drag->setPixmap(dragPixmap());
+            drag->exec(Qt::CopyAction);
+            press_pos_ = QPoint();
+        }
+        QLabel::mouseMoveEvent(e);
+        e->accept();
+    }
+    void mouseReleaseEvent(QMouseEvent* e) override
+    {
+        press_pos_ = QPoint();
+        QLabel::mouseReleaseEvent(e);
+        e->accept();
+    }
+
+private:
+    QString topic_;
+    QString group_;
+    QPoint press_pos_;
+};
+
+class PlotChart : public QOpenGLWidget
+{
+public:
+    explicit PlotChart(QWidget* parent = nullptr) : QOpenGLWidget(parent)
+    {
+        setMinimumSize(320, 180);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        setAcceptDrops(true);
+        // 显式请求 OpenGL 3.3 Core + 4x MSAA：原生 GL_LINE_STRIP 与
+        // QPainter 的 GL 图形引擎在同一上下文中工作，MSAA 负责线条抗锯齿
+        QSurfaceFormat fmt = format();
+        fmt.setVersion(3, 3);
+        fmt.setProfile(QSurfaceFormat::CoreProfile);
+        fmt.setSamples(4);
+        setFormat(fmt);
+    }
+
+    // 添加一条曲线（dropEvent 按字段组分分量逐个调用；重复添加忽略）
+    void addField(const QString& topic, const QString& field)
+    {
+        const std::string t = topic.toStdString();
+        const std::string f = field.toStdString();
+        for (const auto& cur : curves_)
+            if (cur.topic == t && cur.field == f)
+                return;
+        Curve cur;
+        cur.topic = t;
+        cur.field = f;
+        cur.label = topic + QStringLiteral(" \u00b7 ") + field;
+        cur.color = colorForAxis(f);
+        curves_.push_back(std::move(cur));
+        update();
+    }
+
+    // 移除指定话题的所有曲线（Remove / 切换话题时由主线程调用）
+    void removeFieldTopic(const QString& topic)
+    {
+        const std::string t = topic.toStdString();
+        const size_t before = curves_.size();
+        curves_.erase(std::remove_if(curves_.begin(), curves_.end(),
+                                     [t](const Curve& c) { return c.topic == t; }),
+                      curves_.end());
+        if (curves_.size() != before)
+            update();
+    }
+
+    // 主线程 flush：把新到的采样按 (topic, field) 追加进匹配曲线
+    void feed(const std::map<std::pair<std::string, std::string>,
+                             std::vector<std::pair<double, double>>>& samples)
+    {
+        bool touched = false;
+        for (auto& cur : curves_) {
+            const auto it = samples.find(std::make_pair(cur.topic, cur.field));
+            if (it == samples.end() || it->second.empty())
+                continue;
+            for (const auto& s : it->second) {
+                cur.t.push_back(s.first);
+                cur.v.push_back(s.second);
+            }
+            const size_t n = cur.t.size();
+            if (n > kPlotCurveCap) {   // 超过上限丢弃最旧样本
+                const size_t over = n - kPlotCurveCap;
+                cur.t.erase(cur.t.begin(), cur.t.begin() + (ptrdiff_t)over);
+                cur.v.erase(cur.v.begin(), cur.v.begin() + (ptrdiff_t)over);
+            }
+            touched = true;
+        }
+        if (touched)
+            update();
+    }
+
+    // 清空全部曲线（右键菜单项）
+    void clearAll()
+    {
+        if (!curves_.empty()) {
+            curves_.clear();
+            update();
+        }
+    }
+
+protected:
+    void dragEnterEvent(QDragEnterEvent* e) override
+    {
+        if (e->mimeData()->hasFormat(QLatin1String(kPlotFieldMime))) {
+            dragging_ = true;
+            update();
+            e->acceptProposedAction();
+        }
+    }
+    void dragMoveEvent(QDragMoveEvent* e) override
+    {
+        if (e->mimeData()->hasFormat(QLatin1String(kPlotFieldMime)))
+            e->acceptProposedAction();
+    }
+    void dragLeaveEvent(QDragLeaveEvent* /*e*/) override
+    {
+        if (dragging_) {
+            dragging_ = false;
+            update();
+        }
+    }
+    void dropEvent(QDropEvent* e) override
+    {
+        dragging_ = false;
+        const QByteArray data = e->mimeData()->data(QLatin1String(kPlotFieldMime));
+        const QStringList lines = QString::fromUtf8(data).split(
+            QLatin1Char('\n'), Qt::SkipEmptyParts);
+        if (lines.size() < 2)
+            return;
+        const QString topic = lines[0].trimmed();
+        const QString group = lines[1].trimmed();
+        const char* comps = nullptr;
+        if (group == QLatin1String("orientation"))
+            comps = "xyzw";
+        else if (group == QLatin1String("angular_velocity"))
+            comps = "xyz";
+        else if (group == QLatin1String("linear_acceleration"))
+            comps = "xyz";
+        if (!comps)
+            return;
+        for (const char* pi = comps; *pi; ++pi)
+            addField(topic, group + QLatin1Char('.') + QLatin1Char(*pi));
+        e->acceptProposedAction();
+    }
+
+    // 点击右上角图例（折线信息）即可显示/隐藏对应曲线；
+    // 右键菜单仅保留"清空所有曲线"。
+    void mousePressEvent(QMouseEvent* e) override
+    {
+        if (e->button() == Qt::LeftButton) {
+            const QPointF pos = e->pos();
+            for (size_t i = 0; i < legend_rects_.size() && i < curves_.size(); ++i) {
+                if (legend_rects_[i].contains(pos)) {
+                    curves_[i].visible = !curves_[i].visible;
+                    update();
+                    e->accept();
+                    return;
+                }
+            }
+        }
+        QOpenGLWidget::mousePressEvent(e);
+    }
+
+    void contextMenuEvent(QContextMenuEvent* e) override
+    {
+        if (curves_.empty())
+            return;
+        QMenu menu(this);
+        QAction* clear = menu.addAction(QStringLiteral("\u6e05\u7a7a\u6240\u6709\u66f2\u7ebf"));
+        connect(clear, &QAction::triggered, this, [this]() { clearAll(); });
+        menu.exec(e->globalPos());
+    }
+
+    void paintGL() override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const QRectF r = QRectF(rect());
+        if (r.width() < 60 || r.height() < 40)
+            return;
+
+        // 深色画布（标题在自绘 dock 标题栏里，这里只画数据区）
+        p.fillRect(r, QColor(0x18, 0x1c, 0x20));
+        const double padL = 56, padT = 14, padR = 12, padB = 22;
+        const QRectF chart = r.adjusted(padL, padT, -padR, -padB);
+        if (chart.width() < 20 || chart.height() < 20)
+            return;
+
+        // ---- 时间窗口：右端 = 最新样本。数据不足一个滚动窗口时把可视区间
+        // 缩到实际数据跨度（留 15% 边距），曲线始终铺满横轴而不是挤在一侧 ----
+        double tEnd = -std::numeric_limits<double>::max();
+        double tBeg = std::numeric_limits<double>::max();
+        size_t total = 0;
+        for (const auto& cur : curves_) {
+            if (!cur.visible)
+                continue;
+            total += cur.t.size();
+            if (!cur.t.empty()) {
+                if (cur.t.back() > tEnd)
+                    tEnd = cur.t.back();
+                if (cur.t.front() < tBeg)
+                    tBeg = cur.t.front();
+            }
+        }
+        const bool anyData = total > 0 &&
+                             tEnd > -std::numeric_limits<double>::max() / 2.0;
+        double win = kPlotTimeWindow;
+        if (anyData) {
+            const double span = std::max(tEnd - tBeg, 0.0);
+            // 数据不足一个滚动窗口时，窗口宽度直接等于实际跨度：
+            // tLeft == tBeg，曲线从横轴最左铺到最右，不留左端空白。
+            if (span > 0.0 && span < win)
+                win = std::max(span, 0.05);
+        }
+        const double tLeft = anyData ? tEnd - win : 0.0;
+
+        // ---- Y 轴自适应范围（只统计窗口内的有限值） ----
+        double yLo = std::numeric_limits<double>::max();
+        double yHi = -std::numeric_limits<double>::max();
+        for (const auto& cur : curves_) {
+            if (!cur.visible)
+                continue;
+            const size_t n = cur.t.size();
+            size_t start = 0;
+            if (anyData)
+                while (start < n && cur.t[start] < tLeft)
+                    ++start;
+            for (size_t i = start; i < n; ++i) {
+                const double v = cur.v[i];
+                if (std::isfinite(v)) {
+                    yLo = std::min(yLo, v);
+                    yHi = std::max(yHi, v);
+                }
+            }
+        }
+        if (yLo > yHi) {
+            yLo = 0.0;
+            yHi = 1.0;
+        }
+        if (yHi - yLo < 1e-12) {   // 常值曲线也要有线
+            yLo -= 0.5;
+            yHi += 0.5;
+        }
+        const double padY = (yHi - yLo) * 0.1;
+        yLo -= padY;
+        yHi += padY;
+
+        // ---- 网格 + 刻度 ----
+        p.setPen(QColor(0x28, 0x2d, 0x33));
+        for (int i = 0; i <= 4; ++i) {
+            const double fy = chart.top() + chart.height() * i / 4.0;
+            p.drawLine(QPointF(chart.left(), fy), QPointF(chart.right(), fy));
+        }
+        for (int i = 1; i < 6; ++i) {
+            const double fx = chart.left() + chart.width() * i / 6.0;
+            p.drawLine(QPointF(fx, chart.top()), QPointF(fx, chart.bottom()));
+        }
+        p.setPen(QColor(0x6f, 0x76, 0x7d));
+        for (int i = 0; i <= 4; ++i) {
+            const double fy = chart.top() + chart.height() * i / 4.0;
+            const double value = yHi - (yHi - yLo) * i / 4.0;
+            p.drawText(QRectF(0, fy - 8, padL - 8, 16),
+                       Qt::AlignRight | Qt::AlignVCenter, formatNumber(value));
+        }
+        if (anyData) {   // X 轴时间刻度：相对最新时刻的秒数提示
+            for (int i = 0; i <= 6; ++i) {
+                const double fx = chart.left() + chart.width() * i / 6.0;
+                const double rel = (i / 6.0 - 1.0) * win;               // <= 0
+                p.drawText(QRectF(fx - 20, chart.bottom() + 3, 40, 14),
+                           Qt::AlignHCenter | Qt::AlignTop, formatRelative(rel));
+            }
+        }
+
+        // ---- 空态 / 拖拽悬停提示 ----
+        if (curves_.empty()) {
+            p.setPen(QColor(0x5f, 0x66, 0x6d));
+            p.drawText(chart, Qt::AlignCenter,
+                       QStringLiteral("\u62d6\u52a8\u5de6\u4fa7 Imu \u4fe1\u606f\u680f\u7684\u5b57\u6bb5\u5230\u6b64\u5904\u7ed8\u56fe\n\u4f8b\u5982\u62d6\u52a8 angular velocity \u751f\u6210 x/y/z \u4e09\u6761\u66f2\u7ebf"));
+        } else if (dragging_) {
+            p.setPen(QColor(0x2f, 0x6f, 0xbf));
+            p.drawRect(chart.adjusted(0, 0, -1, -1));
+        }
+        p.end();   // 退出 QPainter，转入原生 GL 阶段
+
+        // ---- 曲线：原生 OpenGL（VBO + GL_LINE_STRIP，仿 Pangolin 管线）----
+        // CPU 每帧只做“顶点数组上传 + 一次 draw call”，光栅化交给 GPU；
+        // 每曲线按步长抽样、单帧点数封顶 kMaxDrawnPoints，上传量也有上界。
+        render_curves_native(chart, tLeft, win, yLo, yHi, anyData);
+
+        // ---- 图例（在曲线之上再画一层，避免半透明底色与文字被曲线盖过）----
+        {
+            QPainter p2(this);
+            p2.setRenderHint(QPainter::Antialiasing, true);
+            const QFontMetrics fm = p2.fontMetrics();
+            int ly = (int)chart.top() + 4;
+            legend_rects_.clear();
+            for (size_t i = 0; i < curves_.size(); ++i) {
+                const Curve& cur = curves_[i];
+                const int w = fm.horizontalAdvance(cur.label) + 18;
+                const QRectF lr(chart.right() - w - 6, ly, w, 16);
+                legend_rects_.push_back(lr);
+                p2.fillRect(lr, QColor(0, 0, 0, 130));
+                p2.setBrush(QBrush());
+                p2.drawRect(QRectF(lr.left() + 3, lr.top() + 4, 9, 9));
+                p2.fillRect(QRectF(lr.left() + 4, lr.top() + 5, 7, 7),
+                            cur.visible ? cur.color : QColor(0x55, 0x5a, 0x60));
+                p2.setPen(cur.visible ? QColor(0xe8, 0xe8, 0xe8)
+                                      : QColor(0x77, 0x7c, 0x82));
+                p2.drawText(QRectF(lr.left() + 15, lr.top(), lr.width() - 19, 16),
+                            Qt::AlignLeft | Qt::AlignVCenter, cur.label);
+                if (!cur.visible)   // 隐藏的曲线：文字加删除线
+                    p2.drawLine(QPointF(lr.left() + 15, ly + 8.5),
+                                QPointF(lr.right() - 3, ly + 8.5));
+                ly += 18;
+            }
+        }
+    }
+
+private:
+    // 曲线：话题 + 字段 + 样本滚动窗口（flush 喂入，仅主线程读/绘）
+    struct Curve {
+        std::string topic;
+        std::string field;
+        QString label;
+        QColor color;
+        bool visible = true;   // 图例点击切换：false 时不绘制
+        std::deque<double> t;   // 时间（秒）
+        std::deque<double> v;   // 采样值
+    };
+    std::vector<Curve> curves_;
+    std::vector<QRectF> legend_rects_;   // 图例点击命中区（与 curves_ 顺序一致）
+    bool dragging_ = false;
+
+    // ---- 原生 OpenGL：VBO + GL_LINE_STRIP（仿 Pangolin）----
+    void initializeGL() override
+    {
+        static const char kVert[] =
+            "#version 330 core\n"
+            "in vec2 aPos;\n"
+            "uniform vec2 uSize;\n"
+            "void main() {\n"
+            "    vec2 ndc = vec2(aPos.x / uSize.x * 2.0 - 1.0,\n"
+            "                    1.0 - aPos.y / uSize.y * 2.0);\n"
+            "    gl_Position = vec4(ndc, 0.0, 1.0);\n"
+            "}\n";
+        static const char kFrag[] =
+            "#version 330 core\n"
+            "uniform vec4 uColor;\n"
+            "out vec4 fragColor;\n"
+            "void main() { fragColor = uColor; }\n";
+
+        delete plot_prog_;
+        plot_prog_ = new QOpenGLShaderProgram(this);
+        plot_prog_->addShaderFromSourceCode(QOpenGLShader::Vertex, kVert);
+        plot_prog_->addShaderFromSourceCode(QOpenGLShader::Fragment, kFrag);
+        plot_prog_->bindAttributeLocation("aPos", 0);
+        plot_prog_->link();
+        plot_vbo_.create();
+        plot_vbo_.setUsagePattern(QOpenGLBuffer::StreamDraw);
+        plot_vao_.create();
+        plot_vao_.bind();
+        plot_vbo_.bind();
+        QOpenGLContext::currentContext()->functions()
+            ->glEnableVertexAttribArray(0);
+        QOpenGLContext::currentContext()->functions()->glVertexAttribPointer(
+            0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+        plot_vbo_.release();
+        plot_vao_.release();
+    }
+
+    void render_curves_native(const QRectF& chart, double tLeft, double win,
+                              double yLo, double yHi, bool anyData)
+    {
+        if (curves_.empty() || !plot_prog_)
+            return;
+        QOpenGLFunctions* f = QOpenGLContext::currentContext()->functions();
+        const double dpr = devicePixelRatioF();
+        f->glViewport(0, 0, (GLsizei)(width() * dpr),
+                      (GLsizei)(height() * dpr));
+        f->glDisable(GL_DEPTH_TEST);
+        f->glEnable(GL_BLEND);
+        f->glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        f->glLineWidth(1.0f);   // macOS Core Profile 的线宽上限即 1.0，MSAA 负责平滑
+
+        plot_prog_->bind();
+        plot_prog_->setUniformValue("uSize",
+                                    QVector2D((float)width(), (float)height()));
+        plot_vao_.bind();
+
+        std::vector<float> pts;
+        pts.reserve(2 * kMaxDrawnPoints + 8);
+        const double denom = std::max(win, 1e-9);
+        for (const auto& cur : curves_) {
+            if (!cur.visible)
+                continue;
+            const size_t n = cur.t.size();
+            if (n < 2)
+                continue;
+            size_t start = 0;
+            if (anyData)
+                while (start < n && cur.t[start] < tLeft)
+                    ++start;
+            const size_t count = n - start;
+            if (count < 2)
+                continue;
+            const size_t stride = (count + kMaxDrawnPoints - 1) / kMaxDrawnPoints;
+            pts.clear();
+            for (size_t i = start; i < n; i += stride) {
+                const double v = cur.v[i];
+                if (!std::isfinite(v))
+                    continue;   // 非有限值不参与连线
+                pts.push_back((float)(
+                    chart.left() + (cur.t[i] - tLeft) / denom * chart.width()));
+                pts.push_back((float)(
+                    chart.bottom() - (v - yLo) / (yHi - yLo) * chart.height()));
+            }
+            // 步长抽样可能跳过最新样本点，导致曲线右端不到最新时刻。
+            // 末点必须入列：保证曲线右端始终到达窗口右缘。
+            if ((n - 1 - start) % stride != 0) {
+                const size_t last = n - 1;
+                const double v = cur.v[last];
+                if (std::isfinite(v)) {
+                    pts.push_back((float)(
+                        chart.left() + (cur.t[last] - tLeft) / denom * chart.width()));
+                    pts.push_back((float)(
+                        chart.bottom() - (v - yLo) / (yHi - yLo) * chart.height()));
+                }
+            }
+            const GLsizei vcount = (GLsizei)(pts.size() / 2);
+            if (vcount < 2)
+                continue;
+            const QColor& cq = cur.color;
+            plot_prog_->setUniformValue(
+                "uColor",
+                QVector4D((float)cq.redF(), (float)cq.greenF(), (float)cq.blueF(),
+                          (float)cq.alphaF()));
+            plot_vbo_.bind();
+            plot_vbo_.allocate(pts.data(), (GLint)(pts.size() * sizeof(float)));
+            f->glDrawArrays(GL_LINE_STRIP, 0, vcount);
+            plot_vbo_.release();
+        }
+
+        plot_vao_.release();
+        plot_prog_->release();
+    }
+
+    QOpenGLShaderProgram* plot_prog_ = nullptr;
+    QOpenGLBuffer plot_vbo_;
+    QOpenGLVertexArrayObject plot_vao_;
+
+    static QColor colorForAxis(const std::string& field)
+    {
+        if (!field.empty())
+            switch (field.back()) {
+            case 'x': return QColor(0xe5, 0x6a, 0x6a);   // 红
+            case 'y': return QColor(0x6a, 0xc9, 0x6a);   // 绿
+            case 'z': return QColor(0x63, 0x98, 0xe0);   // 蓝
+            case 'w': return QColor(0xe8, 0xa6, 0x5c);   // 橙
+            default: break;
+            }
+        static const QColor pool[] = {QColor(0x2f, 0x6f, 0xbf),
+                                      QColor(0xa5, 0x5a, 0xd0),
+                                      QColor(0x57, 0xb8, 0xb8),
+                                      QColor(0xc9, 0x8a, 0x4e)};
+        static int pick = 0;
+        return pool[(pick++) % 4];
+    }
+
+    static QString formatNumber(double v)
+    {
+        const double av = std::fabs(v);
+        if (av >= 100.0)  return QString::number(v, 'f', 0);
+        if (av >= 1.0)    return QString::number(v, 'f', 1);
+        if (av >= 0.01)   return QString::number(v, 'f', 2);
+        return QString::number(v, 'f', 3);
+    }
+
+    static QString formatRelative(double rel)
+    {
+        if (rel >= -10.0)
+            return QString::number(rel, 'f', 1) + QStringLiteral("s");
+        return QString::number(rel, 'f', 0) + QStringLiteral("s");
+    }
+};
+
 // ==========================================================================
 // TopicPickerDialog —— Add 按钮弹出的子窗口：列出发布端当前所有可用 topic。
 // 枚举（空订阅握手）在后台线程完成（见 Visualize::show_topic_picker），
@@ -465,27 +1046,70 @@ public:
     explicit TopicPickerDialog(QWidget* parent = nullptr)
         : QDialog(parent)
     {
-        setWindowTitle(QStringLiteral("Add Topic"));
-        resize(460, 540);
+        setWindowTitle(QStringLiteral("Add"));
+        resize(480, 560);
 
         QVBoxLayout* lay = new QVBoxLayout(this);
 
-        tree_ = new QTreeWidget(this);
+        // 两个标签页：Add Topic（默认）/ Add Widget
+        QTabWidget* tabs = new QTabWidget(this);
+
+        // ---------------- Tab 1: Add Topic（原有行为）----------------
+        QWidget* topic_page = new QWidget(tabs);
+        QVBoxLayout* tl = new QVBoxLayout(topic_page);
+        tl->setContentsMargins(4, 4, 4, 4);
+
+        tree_ = new QTreeWidget(topic_page);
         tree_->setColumnCount(2);
         tree_->setHeaderLabels({QStringLiteral("Topic"), QStringLiteral("Datatype")});
         tree_->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
         tree_->header()->setSectionResizeMode(1, QHeaderView::Stretch);
         tree_->setRootIsDecorated(false);
         tree_->setAlternatingRowColors(true);
-        lay->addWidget(tree_, 1);
+        tl->addWidget(tree_, 1);
 
-        hint_ = new QLabel(QStringLiteral("Scanning topics…"), this);
+        hint_ = new QLabel(QStringLiteral("Scanning topics…"), topic_page);
         hint_->setAlignment(Qt::AlignCenter);
-        lay->addWidget(hint_);
+        tl->addWidget(hint_);
+
+        tabs->addTab(topic_page, QStringLiteral("Add Topic"));
+
+        // ---------------- Tab 2: Add Widget（Plot 组件）----------------
+        QWidget* widget_page = new QWidget(tabs);
+        QVBoxLayout* wl = new QVBoxLayout(widget_page);
+        wl->setContentsMargins(8, 8, 8, 8);
+        wl->setSpacing(6);
+
+        QListWidget* widget_list = new QListWidget(widget_page);
+        QListWidgetItem* plot_item =
+            new QListWidgetItem(QStringLiteral("Plot ─ 折线图"),
+                                widget_list);
+        plot_item->setData(Qt::UserRole, QStringLiteral("plot"));
+        widget_list->setCurrentRow(0);
+        wl->addWidget(widget_list, 1);
+
+        tabs->addTab(widget_page, QStringLiteral("Add Widget"));
+
+        lay->addWidget(tabs, 1);
 
         QPushButton* close_btn = new QPushButton(QStringLiteral("Close"), this);
         lay->addWidget(close_btn, 0, Qt::AlignRight);
         connect(close_btn, &QPushButton::clicked, this, &QDialog::accept);
+
+        // 双击 Widget 列表项：按类型创建对应窗口（当前支持 Plot）
+        auto add_selected_widget = [this, widget_list]() {
+            const QString kind = widget_list->currentItem()
+                                     ? widget_list->currentItem()->data(Qt::UserRole).toString()
+                                     : QString();
+            Visualize* v = g_vis.load(std::memory_order_relaxed);
+            if (!v)
+                return;
+            if (kind == QStringLiteral("plot"))
+                v->add_plot();
+            accept();
+        };
+        connect(widget_list, &QListWidget::itemDoubleClicked, this,
+                [add_selected_widget](QListWidgetItem*) { add_selected_widget(); });
 
         connect(tree_, &QTreeWidget::itemDoubleClicked, this,
                 [this](QTreeWidgetItem* item, int) {
@@ -569,6 +1193,18 @@ static void dispatch_raw(Visualize* v,
                         (int)m.width, (int)m.height,
                         QString::fromStdString(m.encoding));
             push_image_rgba(v, m);
+        }
+    } else if (raw.data_type == "sensor_msgs/Imu") {
+        bag_player::Imu m;
+        if (sub.decode(raw, m)) {
+            v->on_imu(QString::fromStdString(m.topic),
+                      m.orientation_x, m.orientation_y,
+                      m.orientation_z, m.orientation_w,
+                      m.angular_velocity_x, m.angular_velocity_y,
+                      m.angular_velocity_z,
+                      m.linear_acceleration_x, m.linear_acceleration_y,
+                      m.linear_acceleration_z,
+                      m.sec, m.nsec);
         }
     } else if (raw.data_type == "geometry_msgs/PointStamped") {
         bag_player::PointStamped m;
@@ -1028,6 +1664,103 @@ void Visualize::add_topic(const QString& topic)
     launch_subscribe(topic);
 }
 
+// ==========================================================================
+// Plot 折线图浮动窗口：Add 弹窗 → Add Widget 双击添加。
+// 默认停靠位置与图像窗口完全一致（左侧 Displays 下方，左下角停靠区），
+// 布局规则与多图像窗口完全相同：第一个与 Displays 垂直分栏并列；已有面板
+// 时参照"添加第二个图像窗口"与其垂直并列（面板总数 ≤ 2）；第三个起与
+// 最近一个合并为标签页。任一面板都可拖动到上/下/左/右或脱出浮动。
+// ==========================================================================
+void Visualize::add_plot(const QString& title)
+{
+    // 标题唯一化：已有同名窗口时追加序号（Plot / Plot 2 / Plot 3 …）
+    QString base = title.isEmpty() ? QStringLiteral("Plot") : title;
+    QString t = base;
+    int seq = 2;
+    const auto taken = [&](const QString& name) {
+        for (const auto& v : plot_views_)
+            if (v.title == name)
+                return true;
+        return false;
+    };
+    while (taken(t))
+        t = base + QStringLiteral(" %1").arg(seq++);
+
+    // 面板：仅折线图区（标题与 ✕ 同放在自绘 dock 标题栏的一行里）
+    QWidget* panel = new QWidget;
+    QVBoxLayout* p = new QVBoxLayout(panel);
+    p->setContentsMargins(2, 2, 2, 2);
+    p->setSpacing(2);
+
+    PlotChart* chart = new PlotChart(panel);
+    p->addWidget(chart, 1);
+
+    // 创建可浮动/停靠面板（仿图像窗口）
+    QDockWidget* dock = new QDockWidget(t, this);
+    dock->setObjectName(QStringLiteral("plot_") + t);
+    dock->setWidget(panel);
+    dock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea |
+                          Qt::TopDockWidgetArea | Qt::BottomDockWidgetArea);
+    dock->setFeatures(QDockWidget::DockWidgetMovable |
+                      QDockWidget::DockWidgetFloatable);
+    dock->resize(420, 300);
+
+    // 自绘标题栏：标题文字与右上角 ✕ 同一行，替代原生双行布局。
+    QWidget* tb = new QWidget(dock);
+    tb->setObjectName(QStringLiteral("plotTitle"));
+    tb->setStyleSheet(QStringLiteral(
+        "QWidget#plotTitle { background-color:#f8f9fa; color:#2b2f33;"
+        " border-bottom:1px solid #d0d4d8; font-weight:normal; }"));
+    QHBoxLayout* th = new QHBoxLayout(tb);
+    th->setContentsMargins(10, 1, 4, 1);
+    th->setSpacing(4);
+    QLabel* tlabel = new QLabel(t, tb);
+    tlabel->setStyleSheet(QStringLiteral("background:transparent;"));
+    QPushButton* close_btn = new QPushButton(QStringLiteral("✕"), tb);
+    close_btn->setToolTip(QStringLiteral("关闭 Plot 窗口"));
+    close_btn->setFixedSize(22, 22);
+    th->addWidget(tlabel);
+    th->addStretch(1);
+    th->addWidget(close_btn);
+    dock->setTitleBarWidget(tb);
+
+    // 默认停靠位置与图像窗口一致（左下角 Displays 下方）
+    if (displays_dock_) {
+        if (!last_image_dock_ && !last_plot_dock_) {
+            // 首个面板：与 Displays 垂直分栏并列
+            addDockWidget(Qt::LeftDockWidgetArea, dock);
+            splitDockWidget(displays_dock_, dock, Qt::Vertical);
+        } else {
+            // 已有面板：参照"添加第二个图像窗口"与其垂直并列；
+            // 面板总数超过 2 个后合并为标签页。
+            QDockWidget* prev = last_plot_dock_ ? last_plot_dock_
+                                                : last_image_dock_;
+            if ((int)(image_views_.size() + plot_views_.size()) <= 2)
+                splitDockWidget(prev, dock, Qt::Vertical);
+            else
+                tabifyDockWidget(prev, dock);
+        }
+    }
+    last_plot_dock_ = dock;
+
+    plot_views_.push_back({panel, dock, chart, t});
+    connect(close_btn, &QPushButton::clicked, this,
+            [this, t]() { close_plot_view(t); });
+}
+
+void Visualize::close_plot_view(const QString& title)
+{
+    for (auto it = plot_views_.begin(); it != plot_views_.end(); ++it) {
+        if (it->title != title)
+            continue;
+        if (last_plot_dock_ == it->dock)
+            last_plot_dock_ = nullptr;
+        delete it->dock;   // QDockWidget 持有 panel（含 chart），一并释放
+        plot_views_.erase(it);
+        return;
+    }
+}
+
 // datatype 的后缀名：取最后一个 '/' 之后的部分（sensor_msgs/Image -> Image）；
 // 无 '/' 时用整个 datatype；为空则返回空串。用于 Display 的默认名称。
 static QString data_type_suffix(const std::string& dt)
@@ -1334,6 +2067,62 @@ void Visualize::ensure_color_row(QTreeWidgetItem* item)
     }
 }
 
+// ==========================================================================
+// Imu 详情子行：sensor_msgs/Imu 的 Display 行展开后显示实时数值
+// （四元数 / 角速度 / 线性加速度），文本每帧由 flush 传入刷新。
+// 幂等：已有该 QLabel（objectName "ImuDetailLabel"）则仅更新文本，
+// 不重复创建子行。
+// ==========================================================================
+void Visualize::ensure_imu_row(QTreeWidgetItem* item,
+                       const QString& orient, const QString& ang, const QString& acc)
+{
+    // 幂等：按 objectName 直接匹配 itemWidget 自身（每个子行的 widget 就是
+    // 该 QLabel，不能再 findChild 查自身）；三个都在则仅刷新文本。
+    QLabel* l_ori = nullptr;
+    QLabel* l_ang = nullptr;
+    QLabel* l_acc = nullptr;
+    for (int i = 0; i < item->childCount(); ++i) {
+        QWidget* w = tree_->itemWidget(item->child(i), 0);
+        if (!w)
+            continue;
+        if (w->objectName() == QLatin1String("ImuOriLabel"))
+            l_ori = qobject_cast<QLabel*>(w);
+        else if (w->objectName() == QLatin1String("ImuAngLabel"))
+            l_ang = qobject_cast<QLabel*>(w);
+        else if (w->objectName() == QLatin1String("ImuAccLabel"))
+            l_acc = qobject_cast<QLabel*>(w);
+    }
+    const auto set_text = [](QLabel* l, const QString& t) {
+        if (l && l->text() != t)
+            l->setText(t);
+    };
+    set_text(l_ori, orient);
+    set_text(l_ang, ang);
+    set_text(l_acc, acc);
+    if (l_ori && l_ang && l_acc)
+        return;   // 三个子行都已就位
+
+    // 补齐缺失子行：可拖拽字段标签（按住左键拖入 Plot 折线图绘图，
+    // 仿 PlotJuggler：拖动 angular velocity / linear acceleration 即在
+    // 图中新增 x / y / z 三条曲线，orientation 新增 x / y / z / w 四条）。
+    // 字段名 = 该 Display 行绑定的话题 + 字段组。
+    const QString topic = item->data(0, Qt::UserRole).toString();
+    const auto append = [&](const char* obj, const char* group, const QString& text) {
+        QTreeWidgetItem* row = new QTreeWidgetItem(item);
+        row->setFlags(row->flags() & ~Qt::ItemIsEditable);
+        row->setFirstColumnSpanned(true);
+        PlotFieldDragLabel* lab =
+            new PlotFieldDragLabel(topic, QLatin1String(group), text, tree_);
+        lab->setObjectName(QLatin1String(obj));
+        lab->setToolTip(QStringLiteral(
+            "\u62d6\u62fd\u5230 Plot \u6298\u7ebf\u56fe\u7a97\u53e3\u5373\u53ef\u7ed8\u5236\u8be5\u5b57\u6bb5\u66f2\u7ebf\uff08\u4eff PlotJuggler\uff09\n"
+            "\u62d6\u52a8\u540e\u6bcf\u4e2a\u5206\u91cf\u81ea\u52a8\u4e3a\u4e00\u6761\u66f2\u7ebf\uff0c\u4f8b\u5982 angular velocity \u4ea7\u751f x / y / z"));
+        tree_->setItemWidget(row, 0, lab);
+    };
+    if (!l_ori) append("ImuOriLabel", "orientation", orient);
+    if (!l_ang) append("ImuAngLabel", "angular_velocity", ang);
+    if (!l_acc) append("ImuAccLabel", "linear_acceleration", acc);
+}
 QComboBox* Visualize::combo_of(QTreeWidgetItem* item) const
 
 {
@@ -1446,6 +2235,10 @@ void Visualize::switch_topic(QTreeWidgetItem* item, const QString& new_topic)
         cb->blockSignals(false);
     }
     retarget_image_view(old_topic, new_topic);   // 图像窗口重绑到新话题
+    // 旧话题的 Plot 曲线一并移除（切走后不再有采样流入）
+    for (auto& pv : plot_views_)
+        if (pv.chart)
+            pv.chart->removeFieldTopic(old_topic);
     launch_subscribe(new_topic);
 }
 
@@ -1530,6 +2323,11 @@ void Visualize::remove_topic(const QString& topic)
 
     // 若是图像话题，其图像窗口一并关闭（窗口内嵌 close_image_view，幂等）
     close_image_view(topic);
+
+    // 该话题的 Plot 曲线一并移除（已取消订阅，不再有新采样）
+    for (auto& pv : plot_views_)
+        if (pv.chart)
+            pv.chart->removeFieldTopic(topic);
 }
 
 // ==========================================================================
@@ -1592,26 +2390,13 @@ void Visualize::ensure_image_view(const QString& topic)
     ImageView v;
     v.topic = topic;
 
-    // 图像窗口：标题栏（话题名 + 左上角"✕"关闭按钮）+ 帧显示区。
-    // 整个 panel 装入 QDockWidget，可拖动停靠或浮动（仿 rviz）。
+    // 图像窗口：仅帧显示区。话题名 / 浮窗化按钮 / 关闭按钮统一放在
+    // QDockWidget 的单层自绘标题栏里（setTitleBarWidget），不再两层。
     QWidget* panel = new QWidget;
     panel->setProperty("image_topic", QVariant(topic));
     QVBoxLayout* p = new QVBoxLayout(panel);
-    p->setContentsMargins(2, 2, 2, 2);
-    p->setSpacing(2);
-
-    QWidget* hdr = new QWidget(panel);
-    QHBoxLayout* h = new QHBoxLayout(hdr);
-    h->setContentsMargins(4, 2, 4, 2);
-    QLabel* name = new QLabel(topic, hdr);
-    name->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    QPushButton* close_btn = new QPushButton(QStringLiteral("✕"), hdr);
-    close_btn->setToolTip(QStringLiteral("关闭图像窗口并移除该订阅"));
-    close_btn->setFixedSize(22, 22);
-    h->addWidget(name);
-    h->addStretch(1);
-    h->addWidget(close_btn);
-    p->addWidget(hdr);
+    p->setContentsMargins(1, 1, 1, 1);
+    p->setSpacing(0);
 
     QLabel* img = new QLabel(panel);
     img->setAlignment(Qt::AlignCenter);
@@ -1626,7 +2411,7 @@ void Visualize::ensure_image_view(const QString& topic)
     v.image_label = img;
     image_views_[t] = v;
 
-    // 创建浮动/可停靠面板：允许拖到四边嵌入或脱出浮动（保留自绘"✕"关订阅）
+    // 创建浮动/可停靠面板：允许拖到四边嵌入或脱出浮动。
     QDockWidget* dock = new QDockWidget(topic, this);
     dock->setObjectName(QStringLiteral("img_") + topic);
     dock->setWidget(panel);
@@ -1635,7 +2420,45 @@ void Visualize::ensure_image_view(const QString& topic)
     dock->setFeatures(QDockWidget::DockWidgetMovable |
                       QDockWidget::DockWidgetFloatable);
     dock->resize(420, 320);
+
+    // 单层自绘标题栏：话题名 + 浮窗化按钮 + ✕ 关闭按钮，同一行。
+    QWidget* tb = new QWidget(dock);
+    tb->setObjectName(QStringLiteral("imgTitle"));
+    tb->setStyleSheet(QStringLiteral(
+        "QWidget#imgTitle { background-color:#f8f9fa; color:#2b2f33;"
+        " border-bottom:1px solid #d0d4d8; font-weight:normal; }"));
+    QHBoxLayout* th = new QHBoxLayout(tb);
+    th->setContentsMargins(10, 1, 4, 1);
+    th->setSpacing(4);
+    QLabel* tlabel = new QLabel(topic, tb);
+    tlabel->setStyleSheet(QStringLiteral("background:transparent;"));
+    QPushButton* float_btn = new QPushButton(QStringLiteral("\u2b22"), tb);
+    float_btn->setToolTip(QStringLiteral("浮窗化 / 停靠窗口"));
+    float_btn->setFixedSize(22, 22);
+    QPushButton* close_btn = new QPushButton(QStringLiteral("✕"), tb);
+    close_btn->setToolTip(QStringLiteral("关闭图像窗口并移除该订阅"));
+    close_btn->setFixedSize(22, 22);
+    th->addWidget(tlabel);
+    th->addStretch(1);
+    th->addWidget(float_btn);
+    th->addWidget(close_btn);
+    dock->setTitleBarWidget(tb);
+    // 浮窗按钮：点击在"浮动独立窗口 / 停靠回主窗口"间切换；图标随状态更新
+    auto update_float_btn = [float_btn](bool floating) {
+        float_btn->setText(floating ? QStringLiteral("\u2b21")
+                                    : QStringLiteral("\u2b22"));
+        float_btn->setToolTip(floating ? QStringLiteral("停靠回主窗口")
+                                       : QStringLiteral("浮窗化为独立窗口"));
+    };
+    connect(float_btn, &QPushButton::clicked, this, [dock, update_float_btn]() {
+        const bool f = !dock->isFloating();
+        dock->setFloating(f);
+        update_float_btn(f);
+    });
+    connect(dock, &QDockWidget::topLevelChanged, this,
+            [update_float_btn](bool top) { update_float_btn(top); });
     v.dock = dock;
+    v.title_label = tlabel;
 
     // 默认布局（仿 rviz）：左侧 Displays 信息列表，其下方（同列，左下角）
     // 叠加停靠图像面板，不占用中央 3D 视图。第一个图像与 Displays 垂直分栏
@@ -1643,13 +2466,19 @@ void Visualize::ensure_image_view(const QString& topic)
     // 最近一个合为标签页。任一面板都可拖动到上/下/左/右或脱出浮动。
     if (!displays_dock_)
         return;
-    if (!last_image_dock_) {
+    // 与 add_plot 完全对称的面板布局：只有 Plot 与 Image 面板都不存在时才
+    // 算"首个面板"（与 Displays 垂直分栏并列）；否则参照最近一个面板垂直
+    // 并列（面板总数 <=2），更多时合为标签页。避免 Image 误判"首个"导致
+    // 与现有 Plot 面板的布局冲突（信息栏被挤掉、新面板不可见）。
+    if (!last_image_dock_ && !last_plot_dock_) {
         addDockWidget(Qt::LeftDockWidgetArea, dock);
         splitDockWidget(displays_dock_, dock, Qt::Vertical);
-    } else if ((int)image_views_.size() <= 2) {
-        splitDockWidget(last_image_dock_, dock, Qt::Vertical);
+    } else if ((int)(image_views_.size() + plot_views_.size()) <= 2) {
+        splitDockWidget(last_image_dock_ ? last_image_dock_ : last_plot_dock_,
+                        dock, Qt::Vertical);
     } else {
-        tabifyDockWidget(last_image_dock_, dock);
+        tabifyDockWidget(last_image_dock_ ? last_image_dock_ : last_plot_dock_,
+                         dock);
     }
     last_image_dock_ = dock;
 
@@ -1696,8 +2525,10 @@ void Visualize::retarget_image_view(const QString& old_topic,
     v.topic = new_topic;
     if (v.panel)
         v.panel->setProperty("image_topic", QVariant(new_topic));
+    if (v.title_label)
+        v.title_label->setText(new_topic);   // 单层标题栏同步显示新话题
     if (v.dock)
-        v.dock->setWindowTitle(new_topic);   // 面板标题同步显示新话题
+        v.dock->setWindowTitle(new_topic);   // 浮动窗口标题同步
     image_views_[n] = std::move(v);
 }
 
@@ -1769,6 +2600,55 @@ void Visualize::on_point(const QString& topic, double x, double y, double z)
     }
 }
 
+void Visualize::on_imu(const QString& topic,
+                       double ox, double oy, double oz, double ow,
+                       double ax, double ay, double az,
+                       double lx, double ly, double lz,
+                       uint64_t sec, uint64_t nsec)
+{
+    const std::string t = topic.toStdString();
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = rows_.find(t);
+    if (it != rows_.end()) {
+        // 展开详情子行内容：四元数 / 角速度 / 线性加速度 各占一行（每帧刷新）
+        char buf[128];
+        std::snprintf(buf, sizeof(buf),
+                      "orientation      ( %.4f, %.4f, %.4f, %.4f )",
+                      ox, oy, oz, ow);
+        it->second.imu_orient = buf;
+        std::snprintf(buf, sizeof(buf),
+                      "angular velocity ( %.4f, %.4f, %.4f )  rad/s",
+                      ax, ay, az);
+        it->second.imu_ang = buf;
+        std::snprintf(buf, sizeof(buf),
+                      "linear acc       ( %.4f, %.4f, %.4f )  m/s^2",
+                      lx, ly, lz);
+        it->second.imu_acc = buf;
+        it->second.last_info = "imu";
+    }
+
+    // Plot 折线图采样缓冲：把 10 个分量按 (话题, 字段) 压入时间序列。
+    // 只做纯数据追加（不触碰 Qt 对象），由主线程 flush 取走喂给曲线；
+    // 单字段缓冲有上限，即使没有 Plot 窗口也不会无限增长。
+    const double stamp = (double)sec + (double)nsec * 1e-9;
+    auto& fields = plot_sample_pending_[t];
+    const auto push = [&fields, stamp](const char* name, double v) {
+        auto& q = fields[name];
+        if (q.size() >= kPlotFieldCap)   // 丢弃最旧一半
+            q.erase(q.begin(), q.begin() + (ptrdiff_t)(q.size() / 2));
+        q.emplace_back(stamp, v);
+    };
+    push("orientation.x",         ox);
+    push("orientation.y",         oy);
+    push("orientation.z",         oz);
+    push("orientation.w",         ow);
+    push("angular_velocity.x",    ax);
+    push("angular_velocity.y",    ay);
+    push("angular_velocity.z",    az);
+    push("linear_acceleration.x", lx);
+    push("linear_acceleration.y", ly);
+    push("linear_acceleration.z", lz);
+}
 void Visualize::on_pointcloud(const QString& topic, const std::vector<float>& xyz,
                               const std::vector<float>& intensity,
                               const std::vector<uint32_t>& rgba,
@@ -1822,6 +2702,9 @@ void Visualize::flush()
         long count;
         std::string data_type;
         std::string info;
+        std::string imu_orient;     // Imu 四元数 (x,y,z,w)
+        std::string imu_ang;        // Imu 角速度 (x,y,z) rad/s
+        std::string imu_acc;        // Imu 线性加速度 (x,y,z) m/s^2
         std::string transformer;    // Color Transformer 着色方式
         int size_pixels = 2;        // Size (Pixels)
         double size_m = 0.0;        // Size (m)
@@ -1833,13 +2716,17 @@ void Visualize::flush()
     std::vector<std::pair<std::string, ImageFrame>> frames;
     std::vector<ThreeDView::CloudFrame> cframes;
     std::vector<std::string> cloud_alive;   // 当前仍订阅的点云话题（几何组存活集）
+    std::map<std::pair<std::string, std::string>,
+             std::vector<std::pair<double, double>>> plot_new;
     {
         std::lock_guard<std::mutex> lk(mtx_);
         snap.reserve(rows_.size());
         for (const auto& kv : rows_)
             snap.push_back({QString::fromStdString(kv.first), kv.second.item,
                             kv.second.count, kv.second.data_type,
-                            kv.second.last_info, kv.second.color_transformer,
+                            kv.second.last_info, kv.second.imu_orient,
+                            kv.second.imu_ang, kv.second.imu_acc,
+                            kv.second.color_transformer,
                             kv.second.size_pixels, kv.second.size_m,
                             kv.second.color_r, kv.second.color_g, kv.second.color_b});
         for (auto& kv : image_pending_)
@@ -1872,7 +2759,23 @@ void Visualize::flush()
             f.transformer = kv.second.transformer;
             cframes.push_back(std::move(f));
         }
+
+        // 取走 Plot 采样缓存：各 (topic, field) 槽位的新样本一次性搬出，
+        // 交给各 Plot 曲线；没有曲线接收的字段自然丢弃（缓冲上限已防膨胀）
+        for (auto& tk : plot_sample_pending_)
+            for (auto& fk : tk.second)
+                if (!fk.second.empty()) {
+                    plot_new.emplace(std::make_pair(tk.first, fk.first),
+                                     std::move(fk.second));
+                    fk.second.clear();
+                }
     }
+
+    // 喂给所有 Plot 窗口的曲线（窗口已关闭时 chart 为 nullptr，自动跳过）
+    if (!plot_new.empty())
+        for (auto& pv : plot_views_)
+            if (pv.chart)
+                pv.chart->feed(plot_new);
 
     // 更新信息列表（item 指针仅主线程使用，无需加锁）
     for (const auto& r : snap) {
@@ -1903,6 +2806,12 @@ void Visualize::flush()
         // 识别为 PointCloud2 话题后确保有 Color Transformer 着色下拉（幂等）
         if (r.data_type == "sensor_msgs/PointCloud2")
             ensure_color_row(r.item);
+        // 识别为 Imu 话题后确保有三个数值子行（幂等；实时刷新数值）
+        if (r.data_type == "sensor_msgs/Imu")
+            ensure_imu_row(r.item,
+                           QString::fromStdString(r.imu_orient),
+                           QString::fromStdString(r.imu_ang),
+                           QString::fromStdString(r.imu_acc));
     }
 
     // 把最新图像帧显示到对应图像窗口
@@ -1959,6 +2868,9 @@ static void print_usage(const char* prog)
 
 int main(int argc, char** argv)
 {
+    // QOpenGLWidget dock 拉出成独立顶层窗口(浮动)时，需要跨顶层窗口
+    // 共享 OpenGL 上下文才能继续渲染；必须在 QApplication 创建前设置。
+    QApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
 #ifdef BAG_PLAYER_HAVE_VTK_VIZ
     // QVTK 要求 QSurfaceFormat 默认格式在 QApplication 创建前设置
     QSurfaceFormat::setDefaultFormat(QVTKOpenGLNativeWidget::defaultFormat());
