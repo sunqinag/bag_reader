@@ -200,6 +200,7 @@ private:
     void ensure_imu_row(QTreeWidgetItem* item,
                        const QString& orient, const QString& ang, const QString& acc);  // Imu 三个数值子行（幂等刷新）
     void launch_subscribe(const QString& topic);                   // 后台订阅公共部分（add/switch 复用）
+    void clear_plot_topic(const QString& topic);   // 新一轮播放开始：清掉该话题旧曲线样本（PlotChart 仅主线程访问）
 
     // 右侧 3D 视图（pimpl 隐藏 VTK 类型，便于无 VTK 构建）
     class ThreeDView;

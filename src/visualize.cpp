@@ -470,6 +470,9 @@ class Visualize::Subscription
 public:
     bag_player::Subscriber sub;   // 注意：Subscriber 非移动、非拷贝
     std::string topic;
+    // 自动重连生命周期标志：false = 当前订阅结束后自动重新订阅（等待新发布）；
+    // true = 用户已移除/切换话题，或窗口已关闭，应停止一切后续动作。
+    std::atomic<bool> cancelled{false};
 };
 
 // 顶层文件内对象指针：订阅线程的回调通过它访问 Visualize 实例。
@@ -645,6 +648,23 @@ public:
             curves_.clear();
             update();
         }
+    }
+
+    // 清空指定话题的全部样本数据（保留曲线定义与图例）。
+    // 自动重连循环在新一轮播放开始时调用：新播放的时间戳从 0 重新计时，
+    // 若不清理会把上一轮的旧曲线与新一轮数据叠加在一起。
+    void clearTopicData(const QString& topic)
+    {
+        const std::string t = topic.toStdString();
+        bool touched = false;
+        for (auto& cur : curves_)
+            if (cur.topic == t && (!cur.t.empty() || !cur.v.empty())) {
+                cur.t.clear();
+                cur.v.clear();
+                touched = true;
+            }
+        if (touched)
+            update();
     }
 
 protected:
@@ -2198,8 +2218,10 @@ void Visualize::switch_topic(QTreeWidgetItem* item, const QString& new_topic)
             break;
         }
     }
-    if (keep)
+    if (keep) {
+        keep->cancelled.store(true);   // 用户主动断开：停止自动重连
         keep->sub.disconnect();
+    }
 
     // 2) 数据行换 key；目标话题已存在时删除本行
     bool drop = false;
@@ -2253,35 +2275,94 @@ void Visualize::launch_subscribe(const QString& topic)
     const std::string t = topic.toStdString();
     auto sub = std::make_shared<Subscription>();
     sub->topic = t;
+    Subscription* subp = sub.get();   // 回调仅用裸指针，避免 shared_ptr 循环引用
 
-    std::thread([this, sub, t]() {
+    std::thread([this, sub, subp, t]() {
         bag_player::Subscriber& S = sub->sub;
-        // 原始回调接口：先拿 net_message，按 data_type 自动识别类型再解码
-        const bool ok = S.subscribe(
-            t,
-            [this, &S](const bag_player::net_message& raw) -> bool {
+        // 原始回调接口：先拿 net_message，按 data_type 自动识别类型再解码。
+        // 回调同时检查 cancelled：用户在等待连接/播放期间移除话题时，
+        // 下一帧到达即返回 false 终止派发，配合 wait() 让循环尽早退出。
+        auto cb = [this, subp, &S](const bag_player::net_message& raw) -> bool {
+            if (subp->cancelled.load())
+                return false;   // 用户已移除/切换话题：停止本次数据流
+            Visualize* v = g_vis.load(std::memory_order_relaxed);
+            if (!v)
+                return false;   // 窗口已关闭：停止回调
+            dispatch_raw(v, S, raw);
+            return true;
+        };
+
+        // 自动重连循环：发布端单轮播放结束（收到 END 帧 / 发布端退出 /
+        // 主动断开）后并不退出，而是重新进入"等待发布端"状态——subscribe()
+        // 内部在没有发布端时会无限重试扫描端口，因此再次 play 时自动恢复
+        // 数据流，无需从界面手动移除话题再重新添加。
+        // 仅在用户移除/切换话题（cancelled）或窗口关闭（g_vis=nullptr）
+        // 时才结束循环。
+        bool first_subscribe = true;   // 首轮订阅无需清理（无旧数据）
+        for (;;) {
+            if (sub->cancelled.load() ||
+                !g_vis.load(std::memory_order_relaxed))
+                break;
+            const bool ok = S.subscribe(t, cb);
+            if (!ok || sub->cancelled.load())
+                break;
+
+            // 回主线程更新状态与重连时清理：以 qApp 为接收人可避免窗口已关闭时悬垂。
+            // 重新播放时若不清理，上一轮的 Plot 曲线样本会与新时间戳的数据叠加。
+            const QString msg =
+                QStringLiteral("subscribed: %1").arg(QString::fromStdString(t));
+            const bool relinked = !first_subscribe;
+            first_subscribe = false;
+            const std::string tt = t;
+            QMetaObject::invokeMethod(qApp, [msg, relinked, tt]() {
                 Visualize* v = g_vis.load(std::memory_order_relaxed);
                 if (!v)
-                    return false;   // 窗口已关闭：停止回调
-                dispatch_raw(v, S, raw);
-                return true;
-            });
-
-        // 回主线程更新状态：以 qApp 为接收人可避免窗口已关闭时悬垂。
-        const QString msg = ok
-            ? QStringLiteral("subscribed: %1").arg(QString::fromStdString(t))
-            : QStringLiteral("subscribe failed: %1 (publisher offline?)")
-                  .arg(QString::fromStdString(t));
-        QMetaObject::invokeMethod(qApp, [msg]() {
-            Visualize* v = g_vis.load(std::memory_order_relaxed);
-            if (v)
+                    return;
+                if (relinked)
+                    v->clear_plot_topic(QString::fromStdString(tt));
                 v->notify(msg);
-        }, Qt::QueuedConnection);
+            }, Qt::QueuedConnection);
+
+            // 阻塞等待本次数据流结束（收到 END 帧 / 发布端退出 / 主动断开）
+            S.wait();
+
+            if (sub->cancelled.load() ||
+                !g_vis.load(std::memory_order_relaxed))
+                break;
+
+            // 播放结束：提示并自动回到等待发布端状态
+            const QString msg2 = QStringLiteral(
+                "playback finished: %1, listening for next publish...")
+                                     .arg(QString::fromStdString(t));
+            QMetaObject::invokeMethod(qApp, [msg2]() {
+                Visualize* v = g_vis.load(std::memory_order_relaxed);
+                if (v)
+                    v->notify(msg2);
+            }, Qt::QueuedConnection);
+        }
     }).detach();
 
     // 后台线程持有 shared_ptr 副本，因此本句之后即便立即 Remove
     // 也不会在订阅过程中释放 Subscriber。
     subs_.push_back(std::move(sub));
+}
+
+// 新一轮播放开始时称为后台调用：清除该话题在 Plot 中的旧样本。
+// 重新播放同一 bag 时时间戳会从 0 重新计时，若不清理
+// 上一轮的曲线会与新数据在同一时间范围叠加显示。
+void Visualize::clear_plot_topic(const QString& topic)
+{
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        const auto it = plot_sample_pending_.find(topic.toStdString());
+        if (it != plot_sample_pending_.end()) {
+            it->second.clear();
+            plot_sample_pending_.erase(it);
+        }
+    }
+    for (auto& pv : plot_views_)
+        if (pv.chart)
+            pv.chart->clearTopicData(topic);
 }
 
 void Visualize::remove_topic(const QString& topic)
@@ -2304,8 +2385,10 @@ void Visualize::remove_topic(const QString& topic)
             break;
         }
     }
-    if (keep)
+    if (keep) {
+        keep->cancelled.store(true);   // 用户主动断开：停止自动重连
         keep->sub.disconnect();
+    }
 
     // 从列表与数据行移除（Qt 对象删除放到锁外）
     QTreeWidgetItem* victim = nullptr;
