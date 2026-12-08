@@ -33,14 +33,23 @@
 
 ## 依赖
 
-| 依赖 | 用途 | 安装(macOS) |
-| --- | --- | --- |
-| OpenCV(core/imgproc,highgui) | `to_cv_mat` 解码、订阅端可视化 | `brew install opencv` |
-| lz4 | bag 数据解压 | `brew install lz4` |
-| bz2 | bag 数据解压 | 系统自带 |
-| PCL(common,visualization,可选) | 点云转换 `to_pcl_cloud()` 与 PCL 查看器 | `brew install pcl` |
-| Qt6(Widgets,OpenGLWidgets,可选) | rviz 可视化窗口的 GUI | `brew install qt` |
-| VTK(GUISupportQt,可选) | rviz 右半 3D 视图(内嵌 VTK 渲染器) | `brew install vtk` |
+构建需要 **CMake ≥ 3.12**（`BZip2::BZip2` 目标需要 3.12+；Ubuntu 18.04+ / Homebrew cmake 均满足）。
+
+| 依赖 | 用途 | 安装(macOS) | 安装(Ubuntu) |
+| --- | --- | --- | --- |
+| OpenCV(core/imgproc,highgui) | `to_cv_mat` 解码、订阅端可视化 | `brew install opencv` | `sudo apt install libopencv-dev` |
+| lz4 | bag 数据解压 | `brew install lz4` | `sudo apt install liblz4-dev` |
+| bz2 | bag 数据解压 | 系统自带 | `sudo apt install libbz2-dev` |
+| PCL(common,visualization,可选) | 点云转换 `to_pcl_cloud()` 与 PCL 查看器 | `brew install pcl` | `sudo apt install libpcl-dev` |
+| Qt6(Widgets,OpenGLWidgets,可选) | rviz 可视化窗口的 GUI | `brew install qt` | `sudo apt install qt6-base-dev` |
+| VTK(GUISupportQt,可选) | rviz 右半 3D 视图(内嵌 VTK 渲染器) | `brew install vtk` | `sudo apt install libvtk9-dev` |
+
+**平台自动适配**：CMakeLists 会自动识别平台——macOS 下探测 Homebrew 前缀
+（`/opt/homebrew` 为 Apple Silicon，`/usr/local` 为 Intel）并补进 `CMAKE_PREFIX_PATH`
+与 `pkg-config` 搜索路径，无需手动传参即可找到 brew/apt 安装的依赖。
+
+**依赖查找的容错**：lz4 优先走 pkg-config，找不到 `.pc` 文件时自动回退 `find_library`
+合成同款目标；bz2 优先用 CMake 的 `BZip2::BZip2` 目标，找不到时回退到裸库名 `bz2`。
 
 PCL 为**可选依赖**：CMake 会探测 `find_package(PCL)`。
 
@@ -66,15 +75,23 @@ cd bag_reader
 # 1. 打开构建目录(不存在则先创建)
 mkdir -p build && cd build
 
-# 2. 配置(自动发现 OpenCV / lz4 / PCL)
+# 2. 配置(自动发现 OpenCV / lz4 / PCL;macOS 自动定位 Homebrew 前缀)
 cmake ..
 
-# 3. 编译
+# 3. 编译(两种写法等价:cmake 的默认生成器就是 Makefile)
 cmake --build . -j
+#   或:make -j
 
 # 4. 安装到本地
 cmake --install .
+#   或:make install
 ```
+
+> 通用流程亦可写作 `cd build && cmake .. && make -j`——`cmake -S . -B build` 与
+> `cd build && cmake ..` 指向同一构建目录、生成同一套 Makefile，二者可互换。
+
+要求 CMake ≥ 3.12。macOS 使用 Homebrew 装依赖、Ubuntu 使用 apt 装依赖均无需
+额外 `-DCMAKE_PREFIX_PATH`（见"依赖"的"平台自动适配"）。
 
 默认安装到 `$HOME/.local`(无需 sudo),生成:
 
@@ -299,10 +316,10 @@ cmake -B app-build -DCMAKE_PREFIX_PATH=$HOME/.local
 ### 2. 工程 CMakeLists.txt
 
 ```cmake
-cmake_minimum_required(VERSION 3.10.0)
+cmake_minimum_required(VERSION 3.12.0)   # bag_reader 导出的目标要求 3.12+(BZip2::BZip2)
 project(my_app CXX)
 
-find_package(bag_reader REQUIRED)     # 自动解析 OpenCV(core/imgproc)、lz4 依赖
+find_package(bag_reader REQUIRED)     # 自动解析 OpenCV(core/imgproc)、lz4、BZip2 依赖
 
 add_executable(my_app main.cpp)
 
